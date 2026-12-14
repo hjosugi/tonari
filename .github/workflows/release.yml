@@ -1,0 +1,36 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    # The oldest supported base: a binary built against GTK 4.14, GStreamer
+    # 1.24 and glibc 2.39 also runs on newer distributions.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK 4 and GStreamer development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir dist
+          cp target/release/tonari README.md README.ja.md LICENSE dist/
+          tar -C dist -czf tonari-x86_64-linux.tar.gz .
+          sha256sum tonari-x86_64-linux.tar.gz > tonari-x86_64-linux.tar.gz.sha256
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
+            tonari-x86_64-linux.tar.gz tonari-x86_64-linux.tar.gz.sha256

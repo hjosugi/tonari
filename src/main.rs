@@ -1,0 +1,290 @@
+//! tonari: use the screen, keyboard and mouse of one Linux PC as a
+//! low-latency wireless monitor and input devices for a GNOME machine.
+
+mod client;
+mod config;
+mod doctor;
+mod geometry;
+mod inputmap;
+mod link;
+mod media;
+mod mutter;
+mod net;
+mod probe;
+mod proto;
+mod receiver;
+mod server;
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+use crate::config::Config;
+use crate::proto::Network;
+
+pub const APP_ID: &str = "io.github.hjosugi.tonari";
+
+#[derive(Parser)]
+#[command(version, about, long_about = None)]
+struct Cli {
+    /// More logging (repeat for debug output)
+    #[arg(short, long, action = clap::ArgAction::Count, global = true)]
+    verbose: u8,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Give this GNOME session a virtual monitor for each client that connects
+    Serve {
+        /// Address to listen on
+        #[arg(long)]
+        listen: Option<IpAddr>,
+        #[arg(long)]
+        port: Option<u16>,
+        /// Also accept clients from this network (CIDR), e.g. 192.168.1.0/24
+        /// or 127.0.0.1. Tailscale addresses are always allowed. Repeatable.
+        #[arg(long)]
+        allow: Vec<Network>,
+        /// Video bitrate in kbit/s
+        #[arg(long)]
+        bitrate: Option<u32>,
+        /// h264 or h265
+        #[arg(long)]
+        codec: Option<String>,
+        /// Encoder speed/quality balance, 1 (quality) to 7 (speed)
+        #[arg(long)]
+        target_usage: Option<u32>,
+        /// Seconds to keep a monitor after its client drops without saying goodbye
+        #[arg(long)]
+        grace: Option<u32>,
+        /// Most monitors to lend at once
+        #[arg(long)]
+        max_clients: Option<usize>,
+    },
+    /// Lend this screen, keyboard and mouse to HOST
+    Connect {
+        /// Server host name, IP address or Tailscale name (default: [client] host in the config)
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        /// Index of the local monitor to use
+        #[arg(long)]
+        monitor: Option<u32>,
+        /// Size of the remote monitor, WIDTHxHEIGHT (default: the local monitor's)
+        #[arg(long, value_parser = proto::parse_size)]
+        size: Option<(u32, u32)>,
+        /// Refresh rate of the remote monitor (default: the local monitor's)
+        #[arg(long)]
+        refresh: Option<f64>,
+        /// Start in a window instead of fullscreen
+        #[arg(long)]
+        windowed: bool,
+        /// Let the local desktop keep Super, Alt+Tab and other system shortcuts
+        #[arg(long)]
+        no_grab: bool,
+        /// Show frame rate, bitrate and round trip time
+        #[arg(long)]
+        stats: bool,
+    },
+    /// Connect without a window, decode for a while and print timings
+    Probe {
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long, value_parser = proto::parse_size, default_value = "1280x720")]
+        size: (u32, u32),
+        #[arg(long, default_value_t = 60.0)]
+        refresh: f64,
+        #[arg(long, default_value_t = 5)]
+        seconds: u64,
+        /// Save the last frame as PNG
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+        /// Send a short pointer and keyboard sequence (moves the remote pointer
+        /// and types "tonari" + Enter)
+        #[arg(long)]
+        input_test: bool,
+        /// Leave without saying goodbye, so the server keeps the monitor for
+        /// its grace period
+        #[arg(long)]
+        keep: bool,
+        /// Measure latency from the clock barcode that
+        /// `examples/input-logger --clock` draws on the remote monitor
+        #[arg(long)]
+        latency: bool,
+    },
+    /// Show or hide a running client window
+    Toggle,
+    /// Check that this machine has what serve and connect need
+    Doctor {
+        #[arg(long, default_value = "h264")]
+        codec: String,
+    },
+    /// Install a user service (server) or a desktop entry (client)
+    Setup {
+        #[arg(value_parser = ["server", "client"])]
+        role: String,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let level = match cli.verbose {
+        0 => "info",
+        1 => "debug",
+        _ => "trace",
+    };
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or(format!("tonari={level},warn")),
+    )
+    .format_target(false)
+    .init();
+    if let Err(e) = run(cli.command) {
+        eprintln!("tonari: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn host_from(arg: Option<String>, cfg: &Config) -> anyhow::Result<String> {
+    arg.or_else(|| cfg.get("client", "host").map(str::to_string))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no host given; pass one or set [client] host in {}",
+                Config::path().display()
+            )
+        })
+}
+
+fn run(command: Command) -> anyhow::Result<()> {
+    let cfg = Config::load();
+    match command {
+        Command::Serve {
+            listen,
+            port,
+            allow,
+            bitrate,
+            codec,
+            target_usage,
+            grace,
+            max_clients,
+        } => {
+            let codec_name = codec
+                .or_else(|| cfg.get("server", "codec").map(str::to_string))
+                .unwrap_or("h264".into());
+            let codec = media::codec(&codec_name)
+                .ok_or_else(|| anyhow::anyhow!("unknown codec {codec_name}"))?;
+            let mut networks: Vec<Network> = proto::DEFAULT_ALLOWED
+                .iter()
+                .map(|s| s.parse().unwrap())
+                .collect();
+            for n in cfg.get_list("server", "allow") {
+                networks.push(
+                    n.parse()
+                        .map_err(|e| anyhow::anyhow!("[server] allow: {e}"))?,
+                );
+            }
+            networks.extend(allow);
+            let opts = server::ServeOptions {
+                listen: listen
+                    .or(cfg.get_parsed("server", "listen")?)
+                    .unwrap_or(IpAddr::from([0, 0, 0, 0])),
+                port: port
+                    .or(cfg.get_parsed("server", "port")?)
+                    .unwrap_or(proto::DEFAULT_PORT),
+                allow: networks,
+                codec,
+                bitrate_kbps: bitrate
+                    .or(cfg.get_parsed("server", "bitrate")?)
+                    .unwrap_or(20_000)
+                    .clamp(500, 500_000),
+                target_usage: target_usage
+                    .or(cfg.get_parsed("server", "target_usage")?)
+                    .unwrap_or(6)
+                    .clamp(1, 7),
+                grace_secs: grace.or(cfg.get_parsed("server", "grace")?).unwrap_or(20),
+                max_clients: max_clients
+                    .or(cfg.get_parsed("server", "max_clients")?)
+                    .unwrap_or(4)
+                    .max(1),
+            };
+            server::run(opts)
+        }
+        Command::Connect {
+            host,
+            port,
+            monitor,
+            size,
+            refresh,
+            windowed,
+            no_grab,
+            stats,
+        } => {
+            let host = host_from(host, &cfg)?;
+            let ip = net::resolve_host(&host)?;
+            let size = match size {
+                Some(s) => Some(s),
+                None => cfg
+                    .get("client", "size")
+                    .map(proto::parse_size)
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!(e))?,
+            };
+            let opts = client::ConnectOptions {
+                host,
+                port: port
+                    .or(cfg.get_parsed("client", "port")?)
+                    .unwrap_or(proto::DEFAULT_PORT),
+                monitor: monitor
+                    .or(cfg.get_parsed("client", "monitor")?)
+                    .unwrap_or(0),
+                size,
+                refresh: refresh.or(cfg.get_parsed("client", "refresh")?),
+                windowed: windowed || cfg.get_parsed("client", "windowed")?.unwrap_or(false),
+                grab_shortcuts: !no_grab
+                    && cfg.get_parsed("client", "grab_shortcuts")?.unwrap_or(true),
+                stats: stats || cfg.get_parsed("client", "stats")?.unwrap_or(false),
+            };
+            client::run(opts, ip, config::client_id())
+        }
+        Command::Probe {
+            host,
+            port,
+            size,
+            refresh,
+            seconds,
+            snapshot,
+            input_test,
+            keep,
+            latency,
+        } => {
+            let host = host_from(host, &cfg)?;
+            let ip = net::resolve_host(&host)?;
+            println!("probing {host} ({ip})");
+            let opts = probe::ProbeOptions {
+                port: port
+                    .or(cfg.get_parsed("client", "port")?)
+                    .unwrap_or(proto::DEFAULT_PORT),
+                size,
+                refresh,
+                seconds: seconds.max(1),
+                snapshot,
+                input_test,
+                keep,
+                latency,
+            };
+            // A separate id so probing never takes over the window's monitor.
+            probe::run(opts, ip, format!("{}-probe", config::client_id()))
+        }
+        Command::Toggle => client::toggle_running(),
+        Command::Doctor { codec } => {
+            let codec =
+                media::codec(&codec).ok_or_else(|| anyhow::anyhow!("unknown codec {codec}"))?;
+            doctor::run(codec)?;
+            Ok(())
+        }
+        Command::Setup { role } => doctor::setup(&role),
+    }
+}

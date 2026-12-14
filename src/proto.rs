@@ -1,0 +1,385 @@
+//! Wire protocol shared by the server and the clients.
+//!
+//! The control channel is one TCP connection carrying newline-delimited JSON
+//! objects tagged by `"t"`. Video travels separately as RTP over UDP. Before
+//! the server sends video, the client proves it owns its UDP port by sending
+//! "punch" datagrams carrying the nonce from the server's welcome. The punches
+//! also keep the client's firewall conntrack entry open while the screen is
+//! static.
+
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const DEFAULT_PORT: u16 = 7290;
+pub const PUNCH_MAGIC: &[u8] = b"TONARI1 ";
+pub const MAX_LINE: usize = 64 * 1024;
+
+/// Tailscale. Tailscale authenticates and encrypts the peer, so these are safe
+/// to accept without a password. Loopback is deliberately not here: on a
+/// shared machine another user could connect to 127.0.0.1 and type into this
+/// session. Add it with `--allow 127.0.0.1` for local testing.
+pub const DEFAULT_ALLOWED: &[&str] = &["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "t")]
+pub enum Msg {
+    // client -> server
+    /// Ask for a virtual monitor of `w` x `h` pixels at `hz`. `id` is stable
+    /// per client so a reconnect gets its monitor back.
+    #[serde(rename = "hello")]
+    Hello {
+        v: u32,
+        w: u32,
+        h: u32,
+        hz: f64,
+        #[serde(default)]
+        id: String,
+    },
+    /// Absolute pointer position in stream pixels.
+    #[serde(rename = "m")]
+    Motion { x: f64, y: f64 },
+    /// Pointer button, evdev code.
+    #[serde(rename = "b")]
+    Button { b: u32, p: bool },
+    /// Key, evdev code.
+    #[serde(rename = "k")]
+    Key { k: u32, p: bool },
+    /// Smooth scroll with mutter's axis flags.
+    #[serde(rename = "s")]
+    Scroll { dx: f64, dy: f64, f: u32 },
+    /// Discrete scroll: axis 0 vertical, 1 horizontal.
+    #[serde(rename = "sd")]
+    ScrollDiscrete { a: u32, n: i32 },
+    #[serde(rename = "kf")]
+    Keyframe,
+    #[serde(rename = "pause")]
+    Pause,
+    #[serde(rename = "resume")]
+    Resume,
+    #[serde(rename = "ping")]
+    Ping { id: u64 },
+    /// Remove the virtual monitor now instead of after the grace period.
+    #[serde(rename = "bye")]
+    Bye,
+    // server -> client
+    #[serde(rename = "welcome")]
+    Welcome { v: u32, nonce: String, udp: u16 },
+    #[serde(rename = "ready")]
+    Ready { codec: String, w: u32, h: u32 },
+    #[serde(rename = "pong")]
+    Pong { id: u64 },
+    #[serde(rename = "error")]
+    Error { msg: String },
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ProtocolError(pub String);
+
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+pub fn encode(msg: &Msg) -> Vec<u8> {
+    let mut out = serde_json::to_vec(msg).expect("messages always serialize");
+    out.push(b'\n');
+    out
+}
+
+/// Splits a byte stream into messages. Unknown message types are skipped so
+/// newer peers can add messages without breaking older ones.
+#[derive(Default)]
+pub struct LineReader {
+    buf: Vec<u8>,
+}
+
+impl LineReader {
+    pub fn feed(&mut self, data: &[u8]) -> Result<Vec<Msg>, ProtocolError> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        let mut start = 0;
+        while let Some(pos) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            let line = &self.buf[start..start + pos];
+            start += pos + 1;
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            match serde_json::from_slice::<Msg>(line) {
+                Ok(msg) => out.push(msg),
+                Err(e) => {
+                    let value: serde_json::Value = serde_json::from_slice(line)
+                        .map_err(|_| ProtocolError(format!("bad json: {e}")))?;
+                    if value.get("t").and_then(|t| t.as_str()).is_none() {
+                        return Err(ProtocolError("message without type".into()));
+                    }
+                    log::debug!("skipping message: {e}");
+                }
+            }
+        }
+        self.buf.drain(..start);
+        if self.buf.len() > MAX_LINE {
+            return Err(ProtocolError("line too long".into()));
+        }
+        Ok(out)
+    }
+}
+
+/// Collapse runs of consecutive pointer motions into their last one. Motions
+/// separated by a click or key keep their order.
+pub fn coalesce_motion(msgs: Vec<Msg>) -> Vec<Msg> {
+    let mut out: Vec<Msg> = Vec::with_capacity(msgs.len());
+    for msg in msgs {
+        if matches!(msg, Msg::Motion { .. }) && matches!(out.last(), Some(Msg::Motion { .. })) {
+            *out.last_mut().unwrap() = msg;
+        } else {
+            out.push(msg);
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Network {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl std::str::FromStr for Network {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (addr, prefix) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
+        };
+        let addr: IpAddr = addr.parse().map_err(|e| format!("{s}: {e}"))?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(p) => p.parse::<u8>().map_err(|e| format!("{s}: {e}"))?,
+            None => max,
+        };
+        if prefix > max {
+            return Err(format!("{s}: prefix longer than {max}"));
+        }
+        Ok(Network { addr, prefix })
+    }
+}
+
+impl std::fmt::Display for Network {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+impl Network {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, unmap(ip)) {
+            (IpAddr::V4(n), IpAddr::V4(a)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - self.prefix)
+                };
+                u32::from(n) & mask == u32::from(a) & mask
+            }
+            (IpAddr::V6(n), IpAddr::V6(a)) => {
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - self.prefix)
+                };
+                u128::from(n) & mask == u128::from(a) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Strip the IPv4-mapped IPv6 prefix so addresses compare equal.
+pub fn unmap(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+pub fn is_allowed(ip: IpAddr, networks: &[Network]) -> bool {
+    networks.iter().any(|n| n.contains(ip))
+}
+
+pub fn punch_payload(nonce: &str) -> Vec<u8> {
+    let mut out = PUNCH_MAGIC.to_vec();
+    out.extend_from_slice(nonce.as_bytes());
+    out
+}
+
+pub fn parse_punch(data: &[u8]) -> Option<&str> {
+    data.strip_prefix(PUNCH_MAGIC)
+        .and_then(|n| std::str::from_utf8(n).ok())
+}
+
+pub fn parse_size(text: &str) -> Result<(u32, u32), String> {
+    let (w, h) = text
+        .to_ascii_lowercase()
+        .split_once('x')
+        .map(|(w, h)| (w.to_string(), h.to_string()))
+        .ok_or_else(|| format!("{text}: expected WIDTHxHEIGHT"))?;
+    let w: u32 = w.trim().parse().map_err(|e| format!("{text}: {e}"))?;
+    let h: u32 = h.trim().parse().map_err(|e| format!("{text}: {e}"))?;
+    if !(64..=8192).contains(&w) || !(64..=8192).contains(&h) {
+        return Err(format!("{text}: size out of range"));
+    }
+    Ok((w, h))
+}
+
+/// Check a hello and return the monitor mode to create. Sizes are rounded
+/// down to even numbers because the encoders need them.
+pub fn validate_hello(v: u32, w: u32, h: u32, hz: f64) -> Result<(u32, u32, f64), ProtocolError> {
+    if v != PROTOCOL_VERSION {
+        return Err(ProtocolError(format!(
+            "protocol version {v} is not {PROTOCOL_VERSION}"
+        )));
+    }
+    if !(64..=8192).contains(&w) || !(64..=8192).contains(&h) {
+        return Err(ProtocolError(format!("size out of range: {w}x{h}")));
+    }
+    if !(1.0..=360.0).contains(&hz) {
+        return Err(ProtocolError(format!("refresh rate out of range: {hz}")));
+    }
+    Ok((w & !1, h & !1, hz))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_tags() {
+        let msgs = [
+            Msg::Hello {
+                v: 1,
+                w: 1920,
+                h: 1080,
+                hz: 60.0,
+                id: "abc".into(),
+            },
+            Msg::Motion { x: 1.5, y: 2.0 },
+            Msg::Button { b: 272, p: true },
+            Msg::Key { k: 30, p: false },
+            Msg::Scroll {
+                dx: 0.0,
+                dy: 10.0,
+                f: 2,
+            },
+            Msg::ScrollDiscrete { a: 0, n: -1 },
+            Msg::Keyframe,
+            Msg::Pause,
+            Msg::Bye,
+            Msg::Ready {
+                codec: "h264".into(),
+                w: 1920,
+                h: 1080,
+            },
+        ];
+        let mut reader = LineReader::default();
+        let mut wire = Vec::new();
+        for m in &msgs {
+            wire.extend(encode(m));
+        }
+        assert_eq!(reader.feed(&wire).unwrap(), msgs.to_vec());
+        assert_eq!(
+            String::from_utf8(encode(&Msg::Keyframe)).unwrap(),
+            "{\"t\":\"kf\"}\n"
+        );
+        assert_eq!(
+            String::from_utf8(encode(&Msg::Motion { x: 1.0, y: 2.0 })).unwrap(),
+            "{\"t\":\"m\",\"x\":1.0,\"y\":2.0}\n"
+        );
+    }
+
+    #[test]
+    fn reader_handles_split_lines_and_unknown_types() {
+        let mut r = LineReader::default();
+        assert!(r.feed(b"{\"t\":\"pi").unwrap().is_empty());
+        assert_eq!(
+            r.feed(b"ng\",\"id\":3}\n\n{\"t\":\"future\",\"x\":1}\n")
+                .unwrap(),
+            vec![Msg::Ping { id: 3 }]
+        );
+        assert!(r.feed(b"[1,2]\n").is_err());
+        let mut r = LineReader::default();
+        assert!(r.feed(&vec![b'a'; MAX_LINE + 1]).is_err());
+    }
+
+    #[test]
+    fn hello_without_id_is_accepted() {
+        let mut r = LineReader::default();
+        let got = r
+            .feed(b"{\"t\":\"hello\",\"v\":1,\"w\":800,\"h\":600,\"hz\":60}\n")
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![Msg::Hello {
+                v: 1,
+                w: 800,
+                h: 600,
+                hz: 60.0,
+                id: String::new()
+            }]
+        );
+    }
+
+    #[test]
+    fn coalesce_keeps_order_around_clicks() {
+        let m = |x: f64| Msg::Motion { x, y: 0.0 };
+        let b = Msg::Button { b: 272, p: true };
+        let got = coalesce_motion(vec![m(1.0), m(2.0), b.clone(), m(3.0), m(4.0), m(5.0)]);
+        assert_eq!(got, vec![m(2.0), b, m(5.0)]);
+    }
+
+    #[test]
+    fn networks() {
+        let nets: Vec<Network> = DEFAULT_ALLOWED.iter().map(|s| s.parse().unwrap()).collect();
+        assert!(is_allowed("100.103.235.28".parse().unwrap(), &nets));
+        assert!(!is_allowed("127.0.0.1".parse().unwrap(), &nets));
+        assert!(is_allowed("::ffff:100.64.0.1".parse().unwrap(), &nets));
+        assert!(is_allowed("fd7a:115c:a1e0::1".parse().unwrap(), &nets));
+        assert!(!is_allowed("192.168.3.70".parse().unwrap(), &nets));
+        assert!(!is_allowed("100.128.0.1".parse().unwrap(), &nets));
+        let lan: Network = "192.168.3.0/24".parse().unwrap();
+        assert!(lan.contains("192.168.3.70".parse().unwrap()));
+        assert!("10.0.0.0/33".parse::<Network>().is_err());
+        assert!(
+            "0.0.0.0/0"
+                .parse::<Network>()
+                .unwrap()
+                .contains("8.8.8.8".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn punch() {
+        let p = punch_payload("abc123");
+        assert_eq!(parse_punch(&p), Some("abc123"));
+        assert_eq!(parse_punch(b"hello"), None);
+    }
+
+    #[test]
+    fn sizes_and_hello() {
+        assert_eq!(parse_size("1920x1080").unwrap(), (1920, 1080));
+        assert_eq!(parse_size("2560X1440").unwrap(), (2560, 1440));
+        assert!(parse_size("10x10").is_err());
+        assert!(parse_size("wide").is_err());
+        assert_eq!(
+            validate_hello(1, 1921, 1081, 60.0).unwrap(),
+            (1920, 1080, 60.0)
+        );
+        assert!(validate_hello(2, 1920, 1080, 60.0).is_err());
+        assert!(validate_hello(1, 1920, 1080, 0.0).is_err());
+    }
+}

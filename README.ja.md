@@ -1,0 +1,135 @@
+# tonari
+
+[English](README.md)
+
+tonari は、ある Linux PC の画面・キーボード・マウスを、隣の GNOME 機に貸し出すツールです。GNOME 機から見ると、ワイヤレスディスプレイを 1 枚つないだのと同じようにモニターが増え、貸した側の PC のキーボードとマウスでそのまま操作できます。リモートデスクトップではありません。デスクトップを丸ごと複製するのではなく、合成器 (mutter) にとって本物のモニターが 1 枚増えるだけなので、ウィンドウは普通のモニターと同じようにそこへ移せます。
+
+```
+ GNOME 機 (サーバー)                             隣の PC (クライアント)
+ ┌──────────────────────────────┐               ┌──────────────────────────────┐
+ │ mutter: 仮想モニター         │  H.264 / RTP  │ 全画面ウィンドウ、VA-API で  │
+ │   → PipeWire → VA-API 符号化 │ ────────────► │ 復号、DMA-BUF のまま         │
+ │                              │     UDP       │ 合成器へ                     │
+ │ mutter の remote desktop API │ ◄──────────── │ キー、クリック、スクロール、 │
+ │   ← キー、ボタン、ポインタ   │  TCP (JSON)   │ ポインタ位置                 │
+ └──────────────────────────────┘               └──────────────────────────────┘
+```
+
+## 手元にあるように感じる仕組み
+
+- **モニターは接続したときだけ現れます。** クライアントがつなぐと、mutter がクライアントの解像度とリフレッシュレートどおりの仮想モニターを追加し、切るとなくなります。挨拶なしに切れた場合は 20 秒待つので、Wi-Fi が一瞬途切れてもウィンドウの配置は崩れません。
+- **ポインタは遅れません。** カーソルはクライアント側の合成器が描き、送るのは位置だけです。リモートのモニターに 1 対 1 で対応します。
+- **キーはすべて送ります。** Super や Alt+Tab などのシステムショートカットも含め、物理キーコードで送るので、サーバー側のキー配列と入力メソッドがそのまま効きます。
+- **経路が短い。** GPU からの取り込み (DMA-BUF) → B フレームなし・参照 1 枚・小さなバッファで VA-API 符号化 → UDP の RTP → VA-API 復号 → DMA-BUF のまま GTK と合成器へ。ジッタバッファは置かず、パケットを落としたら待たずにキーフレームを要求します。
+
+## 測った遅延
+
+リモートのモニター上でアプリが 1 フレーム描いてから、そのフレームがクライアントで復号されるまでの時間です。`scripts/e2e.sh` で測りました。テスト用アプリが各フレームに時刻を描き、probe が復号した映像からそれを読み取ります。両端とも ThinkPad X13 Gen 1 (Ryzen 5 PRO 4650U、Radeon Vega、mutter 51.1、GStreamer 1.28.9) の 1 台で動かし、H.264 20 Mbit/s です。
+
+| 解像度 | 中央値 | 95 パーセンタイル |
+|---|---|---|
+| 1280×720 @ 60 | 25 ms | 26 ms |
+| 1920×1080 @ 60 | 36 ms | 38 ms |
+
+このうち約 16 ms は、リモート側の合成器の 1 フレーム (アプリの描画 → mutter の合成 → 取り込み) です。符号化は 720p で約 6 ms です。実際のネットワークでは、これに片道の通信遅延と、クライアント側で最大 1 リフレッシュ分の表示待ちが加わります。Wi-Fi では通信が支配的で、混んだ 5 GHz なら 3〜30 ms 程度に、ときどき跳ねが加わります。いちばん効く改善は有線化です (USB の有線 LAN アダプタでも十分です)。
+
+## 必要なもの
+
+| | サーバー (モニターが増える側) | クライアント (画面を貸す側) |
+|---|---|---|
+| デスクトップ | Wayland の GNOME (mutter)。51 で確認。新しい mutter の固定モード付き仮想モニターを使うため GNOME 50 以降 | Linux のデスクトップなら何でも (Wayland / X11) |
+| ライブラリ | GStreamer 1.24 以降、PipeWire と VA のプラグイン、good と bad | GTK 4.14 以降、GStreamer 1.24 以降、gtk4 シンク、good と bad、VA |
+| GPU | VA-API の H.264 (または HEVC) エンコーダ: AMD (Mesa)、Intel | VA-API のデコーダ。なければ gst-libav で CPU 復号 |
+| ネットワーク | クライアントから届くこと。Tailscale は最初から許可 | |
+
+`tonari doctor` がこれらを確認し、足りないパッケージ名を表示します。
+
+## 入れ方
+
+ビルド済みバイナリ (x86_64)。依存は pacman、apt、dnf で入れます。
+
+```sh
+# GNOME 機で
+curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- server
+# 画面を貸す PC で
+curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- client
+```
+
+`server` は systemd のユーザーサービス (`tonari.service`、グラフィカルセッションと連動) を入れて起動します。`client` はアプリ一覧に項目を足します。
+
+ソースから (Rust 1.92 以降と、GTK 4・GStreamer の開発用ファイルが必要):
+
+```sh
+cargo install --git https://github.com/hjosugi/tonari
+tonari setup server   # または tonari setup client
+```
+
+## 使い方
+
+```sh
+tonari connect my-desktop          # ホスト名、IP アドレス、Tailscale の名前
+```
+
+既定の接続先を決めておけば、アプリ一覧やショートカットから起動できます。
+
+```ini
+# ~/.config/tonari/config
+[client]
+host = my-desktop
+```
+
+ウィンドウは 1 枚目のモニターに全画面で開き、新しくできたリモートのモニターを映します。配置はサーバー側の「ディスプレイ」設定で、ほかのモニターと同じように変えられます。
+
+| キー (クライアント) | 動作 |
+|---|---|
+| Ctrl+Alt+Shift+D | この PC に戻る (最小化。映像は止め、モニターは残す) |
+| Ctrl+Alt+Shift+Q | 切断してモニターを外す |
+| Ctrl+Alt+Shift+X | 全画面の切り替え |
+| Ctrl+Alt+Shift+S | フレームレート、ビットレート、往復時間の表示 |
+| Super+Esc | GNOME の機能: システムショートカットを手元のデスクトップに戻す |
+
+ウィンドウに初めてフォーカスが移ったとき、GNOME が「ショートカットの横取りを許可するか」を尋ねます。Super や Alt+Tab も送るなら許可してください。送らない場合は `--no-grab` で起動します。`tonari toggle` (または `tonari connect` をもう一度実行) で、動いているウィンドウを出したり隠したりできるので、グローバルショートカットに割り当てると便利です。
+
+### オプションと設定ファイル
+
+コマンドラインの指定は、`~/.config/tonari/config` の `[client]` か `[server]` にも書けます。
+
+| キー | 既定値 | |
+|---|---|---|
+| `[client] host` | | 接続先 |
+| `[client] monitor` | 0 | 使う手元のモニター |
+| `[client] size`, `refresh` | 手元のモニターの値 | リモートのモニターのモード。例: `2560x1440` |
+| `[client] windowed`, `grab_shortcuts`, `stats` | false, true, false | |
+| `[server] listen`, `port` | 0.0.0.0, 7290 | 制御は TCP、映像は UDP、同じ番号 |
+| `[server] allow` | | 追加で許可するネットワーク。例: `192.168.1.0/24` |
+| `[server] bitrate` | 20000 | kbit/s、固定ビットレート |
+| `[server] codec` | h264 | または h265 |
+| `[server] grace` | 20 | クライアントの戻りを待つ秒数 |
+| `[server] max_clients` | 4 | クライアントごとにモニター 1 枚 |
+
+## セキュリティ
+
+サーバーが受け付けるのは Tailscale のアドレス (100.64.0.0/10、fd7a:115c:a1e0::/48) だけです。ほかは `--allow` か `[server] allow` で足したネットワークに限ります。Tailscale は両端を認証し、通信を暗号化します。LAN を許可した場合の通信は**暗号化されません**。読める人には画面もキー入力も見えるので、信頼できるネットワークだけを許可してください。ループバックも既定では許可しません。共有の機械では、ほかのユーザーが接続できてしまうためです。
+
+サーバーで firewalld が動いているなら、クライアントが来るインターフェースでポートを開けます。例: `sudo firewall-cmd --zone=trusted --add-interface=tailscale0 --permanent`、または `--add-port=7290/tcp --add-port=7290/udp`。
+
+## 困ったとき
+
+- 両方の機械で `tonari doctor` を実行する。
+- `tonari probe HOST` はウィンドウなしで接続し、フレームレート、ビットレート、往復時間を表示します。`--snapshot frame.png` でモニターに映っているものを保存します。
+- サーバーのログ: `journalctl --user -u tonari -f`。詳しく見るなら `tonari -vv serve`。
+- Wi-Fi でときどき映像が一瞬止まる: パケットが落ち、クライアントがキーフレームを待っています。`bitrate` を下げる、5 GHz か有線にする、クライアントの `net.core.rmem_max` を 2 MiB 以上にする (doctor が確認します)。
+
+## 開発
+
+```sh
+cargo test
+cargo build --release --bins --examples
+scripts/e2e.sh     # 入れ子の headless mutter で、モニター・映像・入力・遅延を確認
+```
+
+`scripts/e2e.sh` は専用の D-Bus セッションで別の headless mutter を動かすので、使っているデスクトップには触りません。VA-API の使える GPU が必要です。
+
+## ライセンス
+
+MIT

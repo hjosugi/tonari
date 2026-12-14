@@ -1,0 +1,398 @@
+//! Client side of the control connection, shared by the window and the probe.
+
+use std::cell::RefCell;
+use std::io::{ErrorKind, Read};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gtk4::glib;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+
+use crate::net::{self, Outbox};
+use crate::proto::{self, LineReader, Msg};
+
+const PUNCH_FAST: Duration = Duration::from_millis(200);
+const PUNCH_SLOW: Duration = Duration::from_secs(2);
+const PING_EVERY: Duration = Duration::from_secs(1);
+const DEAD_AFTER: Duration = Duration::from_secs(4);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+
+pub enum LinkEvent {
+    /// Video is about to flow to `udp`.
+    Ready {
+        codec: String,
+        width: u32,
+        height: u32,
+        udp: UdpSocket,
+    },
+    /// The server reported a problem.
+    ServerError(String),
+    /// The link is over; make a new one to retry.
+    Closed(String),
+}
+
+pub struct Hello {
+    pub width: u32,
+    pub height: u32,
+    pub refresh: f64,
+    pub client_id: String,
+}
+
+struct Inner {
+    server: SocketAddr,
+    hello: Hello,
+    tcp: TcpStream,
+    udp: UdpSocket,
+    out: Outbox,
+    reader: LineReader,
+    nonce: Option<String>,
+    udp_port: u16,
+    sources: Vec<glib::SourceId>,
+    connect_watch: Option<glib::SourceId>,
+    connect_timeout: Option<glib::SourceId>,
+    punch: Option<glib::SourceId>,
+    ping_id: u64,
+    pings: Vec<(u64, Instant)>,
+    last_pong: Instant,
+    rtt_ms: Option<f64>,
+    closed: bool,
+    ready: bool,
+}
+
+/// One attempt to talk to a server. Cheap to clone.
+#[derive(Clone)]
+pub struct Link {
+    inner: Rc<RefCell<Inner>>,
+    on_event: Rc<dyn Fn(LinkEvent)>,
+}
+
+impl Link {
+    pub fn connect(
+        host: IpAddr,
+        port: u16,
+        hello: Hello,
+        on_event: impl Fn(LinkEvent) + 'static,
+    ) -> anyhow::Result<Link> {
+        let server = SocketAddr::new(host, port);
+        let domain = Domain::for_address(server);
+        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        sock.set_nonblocking(true)?;
+        match sock.connect(&SockAddr::from(server)) {
+            Ok(()) => {}
+            Err(e)
+                if e.raw_os_error() == Some(libc_einprogress())
+                    || e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => return Err(anyhow::anyhow!("connect {server}: {e}")),
+        }
+        let tcp: TcpStream = sock.into();
+        net::tune(&tcp, host.is_ipv6(), true);
+        let udp = UdpSocket::bind(if host.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        })?;
+        udp.set_nonblocking(true)?;
+        let _ = socket2::SockRef::from(&udp).set_recv_buffer_size(8 * 1024 * 1024);
+        net::tune(&udp, host.is_ipv6(), false);
+        let out = Outbox::new(tcp.try_clone()?);
+        let link = Link {
+            inner: Rc::new(RefCell::new(Inner {
+                server,
+                hello,
+                tcp,
+                udp,
+                out,
+                reader: LineReader::default(),
+                nonce: None,
+                udp_port: port,
+                sources: Vec::new(),
+                connect_watch: None,
+                connect_timeout: None,
+                punch: None,
+                ping_id: 0,
+                pings: Vec::new(),
+                last_pong: Instant::now(),
+                rtt_ms: None,
+                closed: false,
+                ready: false,
+            })),
+            on_event: Rc::new(on_event),
+        };
+        let fd = link.inner.borrow().tcp.as_raw_fd();
+        let l = link.clone();
+        let watch = glib_unix::unix_fd_add_local(
+            fd,
+            glib::IOCondition::OUT | glib::IOCondition::ERR | glib::IOCondition::HUP,
+            move |_, _| {
+                l.connected();
+                glib::ControlFlow::Break
+            },
+        );
+        let l = link.clone();
+        let timeout = glib::timeout_add_local_once(CONNECT_TIMEOUT, move || {
+            // This source is finishing; forget its id before anything else.
+            let pending = {
+                let mut i = l.inner.borrow_mut();
+                let _ = i.connect_timeout.take();
+                i.nonce.is_none()
+            };
+            if pending {
+                l.close("connect: timed out");
+            }
+        });
+        let mut i = link.inner.borrow_mut();
+        i.connect_watch = Some(watch);
+        i.connect_timeout = Some(timeout);
+        drop(i);
+        Ok(link)
+    }
+
+    fn emit(&self, events: Vec<LinkEvent>) {
+        for e in events {
+            (self.on_event)(e);
+        }
+    }
+
+    fn connected(&self) {
+        let err = {
+            let mut i = self.inner.borrow_mut();
+            // The connect watch is finishing on its own.
+            let _ = i.connect_watch.take();
+            i.tcp.take_error().ok().flatten()
+        };
+        if let Some(e) = err {
+            self.close(&format!("connect: {e}"));
+            return;
+        }
+        let fd = self.inner.borrow().tcp.as_raw_fd();
+        let l = self.clone();
+        let read = glib_unix::unix_fd_add_local_full(
+            fd,
+            glib::Priority::HIGH,
+            glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR,
+            move |_, _| l.readable(),
+        );
+        let l = self.clone();
+        let ping = glib::timeout_add_local(PING_EVERY, move || l.ping());
+        let mut i = self.inner.borrow_mut();
+        i.sources.push(read);
+        i.sources.push(ping);
+        i.last_pong = Instant::now();
+    }
+
+    fn readable(&self) -> glib::ControlFlow {
+        let mut buf = [0u8; 65536];
+        let read = self.inner.borrow_mut().tcp.read(&mut buf);
+        let n = match read {
+            Ok(0) => {
+                self.close("server closed the connection");
+                return glib::ControlFlow::Continue;
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                return glib::ControlFlow::Continue;
+            }
+            Err(e) => {
+                self.close(&format!("recv: {e}"));
+                return glib::ControlFlow::Continue;
+            }
+        };
+        let msgs = self.inner.borrow_mut().reader.feed(&buf[..n]);
+        let msgs = match msgs {
+            Ok(m) => m,
+            Err(e) => {
+                self.close(&format!("protocol: {e}"));
+                return glib::ControlFlow::Continue;
+            }
+        };
+        for msg in msgs {
+            if self.inner.borrow().closed {
+                break;
+            }
+            self.handle(msg);
+        }
+        // close() removes this source itself.
+        glib::ControlFlow::Continue
+    }
+
+    fn handle(&self, msg: Msg) {
+        let mut events = Vec::new();
+        match msg {
+            Msg::Welcome { v, nonce, udp } => {
+                if v != proto::PROTOCOL_VERSION {
+                    self.close(&format!(
+                        "server speaks protocol {v}, this client {}",
+                        proto::PROTOCOL_VERSION
+                    ));
+                    return;
+                }
+                let hello = {
+                    let mut i = self.inner.borrow_mut();
+                    i.nonce = Some(nonce);
+                    i.udp_port = udp;
+                    Msg::Hello {
+                        v: proto::PROTOCOL_VERSION,
+                        w: i.hello.width,
+                        h: i.hello.height,
+                        hz: i.hello.refresh,
+                        id: i.hello.client_id.clone(),
+                    }
+                };
+                if let Some(t) = self.inner.borrow_mut().connect_timeout.take() {
+                    t.remove();
+                }
+                self.send(&hello);
+                self.punch_now();
+                self.set_punch_interval(PUNCH_FAST);
+            }
+            Msg::Ready { codec, w, h } => {
+                let udp = {
+                    let mut i = self.inner.borrow_mut();
+                    i.ready = true;
+                    i.udp.try_clone()
+                };
+                self.set_punch_interval(PUNCH_SLOW);
+                match udp {
+                    Ok(udp) => events.push(LinkEvent::Ready {
+                        codec,
+                        width: w,
+                        height: h,
+                        udp,
+                    }),
+                    Err(e) => {
+                        self.close(&format!("udp: {e}"));
+                        return;
+                    }
+                }
+            }
+            Msg::Pong { id } => {
+                let mut i = self.inner.borrow_mut();
+                let now = Instant::now();
+                i.last_pong = now;
+                if let Some(pos) = i.pings.iter().position(|(p, _)| *p == id) {
+                    let (_, sent) = i.pings.remove(pos);
+                    i.rtt_ms = Some((now - sent).as_secs_f64() * 1000.0);
+                }
+            }
+            Msg::Error { msg } => {
+                log::warn!("server: {msg}");
+                events.push(LinkEvent::ServerError(msg));
+            }
+            other => log::debug!("ignoring {other:?}"),
+        }
+        self.emit(events);
+    }
+
+    fn set_punch_interval(&self, every: Duration) {
+        let l = self.clone();
+        let src = glib::timeout_add_local(every, move || {
+            l.punch_now();
+            glib::ControlFlow::Continue
+        });
+        if let Some(old) = self.inner.borrow_mut().punch.replace(src) {
+            old.remove();
+        }
+    }
+
+    fn punch_now(&self) {
+        let i = self.inner.borrow();
+        if let Some(nonce) = &i.nonce {
+            let to = SocketAddr::new(i.server.ip(), i.udp_port);
+            if let Err(e) = i.udp.send_to(&proto::punch_payload(nonce), to) {
+                log::debug!("punch: {e}");
+            }
+        }
+    }
+
+    fn ping(&self) -> glib::ControlFlow {
+        let msg = {
+            let mut i = self.inner.borrow_mut();
+            if i.closed {
+                return glib::ControlFlow::Break;
+            }
+            let now = Instant::now();
+            if now - i.last_pong > DEAD_AFTER {
+                None
+            } else {
+                i.ping_id += 1;
+                let id = i.ping_id;
+                i.pings.push((id, now));
+                if i.pings.len() > 16 {
+                    i.pings.remove(0);
+                }
+                Some(Msg::Ping { id })
+            }
+        };
+        match msg {
+            Some(m) => {
+                self.send(&m);
+                glib::ControlFlow::Continue
+            }
+            None => {
+                self.close("server stopped answering");
+                glib::ControlFlow::Continue
+            }
+        }
+    }
+
+    pub fn send(&self, msg: &Msg) {
+        let i = self.inner.borrow();
+        if !i.closed {
+            i.out.send(&proto::encode(msg));
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        let i = self.inner.borrow();
+        i.ready && !i.closed
+    }
+
+    pub fn rtt_ms(&self) -> Option<f64> {
+        self.inner.borrow().rtt_ms
+    }
+
+    pub fn close(&self, reason: &str) {
+        self.shutdown(reason, false);
+    }
+
+    /// Say goodbye so the server removes the monitor at once.
+    pub fn close_with_bye(&self) {
+        self.shutdown("goodbye", true);
+    }
+
+    fn shutdown(&self, reason: &str, bye: bool) {
+        {
+            let mut i = self.inner.borrow_mut();
+            if i.closed {
+                return;
+            }
+            if bye {
+                use std::io::Write;
+                let _ = (&i.tcp).write(&proto::encode(&Msg::Bye));
+            }
+            i.closed = true;
+            for s in i.sources.drain(..) {
+                s.remove();
+            }
+            if let Some(s) = i.connect_watch.take() {
+                s.remove();
+            }
+            if let Some(s) = i.connect_timeout.take() {
+                s.remove();
+            }
+            if let Some(p) = i.punch.take() {
+                p.remove();
+            }
+            i.out.close();
+            let _ = i.tcp.shutdown(std::net::Shutdown::Both);
+        }
+        log::info!("link closed: {reason}");
+        self.emit(vec![LinkEvent::Closed(reason.to_string())]);
+    }
+}
+
+const fn libc_einprogress() -> i32 {
+    115
+}

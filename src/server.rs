@@ -1,0 +1,837 @@
+//! Server: runs in the GNOME session of the machine that gains monitors.
+//!
+//! Each client that says hello gets its own virtual monitor of the client's
+//! size. Its frames are encoded and sent to that client, and the client's
+//! keyboard and mouse events are injected back. If a connection drops without
+//! a goodbye, the monitor stays for a grace period so a Wi-Fi hiccup does not
+//! shuffle windows around; a reconnect with the same client id takes it back.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_video as gst_video;
+use gtk4::{gio, glib};
+
+use crate::media::{self, Codec, SenderSettings};
+use crate::mutter::VirtualMonitor;
+use crate::net::{self, Outbox};
+use crate::proto::{self, LineReader, Msg, Network};
+
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
+const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(150);
+
+#[derive(Debug, Clone)]
+pub struct ServeOptions {
+    pub listen: IpAddr,
+    pub port: u16,
+    pub allow: Vec<Network>,
+    pub codec: Codec,
+    pub bitrate_kbps: u32,
+    pub target_usage: u32,
+    pub grace_secs: u32,
+    pub max_clients: usize,
+}
+
+struct Conn {
+    stream: TcpStream,
+    peer: IpAddr,
+    nonce: String,
+    reader: LineReader,
+    out: Outbox,
+    last_seen: Instant,
+    client_id: Option<String>,
+    mode: Option<(u32, u32, f64)>,
+    udp_addr: Option<SocketAddr>,
+    sent_ready: bool,
+    watch: Option<glib::SourceId>,
+}
+
+impl Conn {
+    fn send(&self, msg: &Msg) {
+        self.out.send(&proto::encode(msg));
+    }
+}
+
+struct Display {
+    generation: u64,
+    width: u32,
+    height: u32,
+    refresh: f64,
+    vm: Option<VirtualMonitor>,
+    pipeline: Option<gst::Pipeline>,
+    bus_watch: Option<gst::bus::BusWatchGuard>,
+    /// Frames are dropped at the source while this is set.
+    hold: Arc<AtomicBool>,
+    enc: Option<gst::Element>,
+    sink: Option<gst::Element>,
+    ready: bool,
+    target: Option<SocketAddr>,
+    paused: bool,
+    open: bool,
+    last_keyframe: Option<Instant>,
+    grace: Option<glib::SourceId>,
+    conn: Option<u64>,
+}
+
+impl Display {
+    fn set_target(&mut self, addr: Option<SocketAddr>) {
+        self.target = addr;
+        if let Some(sink) = &self.sink {
+            sink.emit_by_name::<()>("clear", &[]);
+            if let Some(addr) = addr {
+                sink.emit_by_name::<()>("add", &[&addr.ip().to_string(), &i32::from(addr.port())]);
+            }
+        }
+        self.apply();
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        self.apply();
+    }
+
+    fn apply(&mut self) {
+        if !self.ready {
+            return;
+        }
+        let want_open = self.target.is_some() && !self.paused;
+        if want_open == self.open {
+            return;
+        }
+        self.open = want_open;
+        self.hold.store(!want_open, Ordering::Relaxed);
+        log::info!("video {}", if want_open { "flowing" } else { "held" });
+        if want_open {
+            self.force_keyframe(true);
+        }
+    }
+
+    fn force_keyframe(&mut self, force: bool) {
+        let Some(enc) = &self.enc else { return };
+        let now = Instant::now();
+        if !force
+            && self
+                .last_keyframe
+                .is_some_and(|t| now - t < KEYFRAME_MIN_INTERVAL)
+        {
+            return;
+        }
+        self.last_keyframe = Some(now);
+        let event = gst_video::UpstreamForceKeyUnitEvent::builder()
+            .all_headers(true)
+            .build();
+        if let Some(pad) = enc.static_pad("src") {
+            pad.send_event(event);
+        }
+    }
+
+    fn stop(&mut self) {
+        self.ready = false;
+        self.bus_watch = None;
+        if let Some(p) = self.pipeline.take() {
+            let _ = p.set_state(gst::State::Null);
+        }
+        self.enc = None;
+        self.sink = None;
+        if let Some(g) = self.grace.take() {
+            g.remove();
+        }
+        if let Some(mut vm) = self.vm.take() {
+            vm.stop();
+        }
+    }
+}
+
+pub struct Server {
+    opts: ServeOptions,
+    bus: gio::DBusConnection,
+    tcp: TcpListener,
+    udp: UdpSocket,
+    conns: HashMap<u64, Conn>,
+    displays: HashMap<String, Display>,
+    next_id: u64,
+    dispatching: Option<u64>,
+    weak: Weak<RefCell<Server>>,
+}
+
+type Shared = Rc<RefCell<Server>>;
+
+impl Server {
+    pub fn new(opts: ServeOptions) -> anyhow::Result<Shared> {
+        let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+        let addr = SocketAddr::new(opts.listen, opts.port);
+        let tcp =
+            TcpListener::bind(addr).map_err(|e| anyhow::anyhow!("cannot listen on {addr}: {e}"))?;
+        tcp.set_nonblocking(true)?;
+        let udp =
+            UdpSocket::bind(addr).map_err(|e| anyhow::anyhow!("cannot bind udp {addr}: {e}"))?;
+        udp.set_nonblocking(true)?;
+        let _ = socket2::SockRef::from(&udp).set_send_buffer_size(4 * 1024 * 1024);
+        net::tune(&udp, opts.listen.is_ipv6(), false);
+        log::info!(
+            "listening on {addr} (tcp+udp), allowed: {}",
+            opts.allow
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let tcp_fd = tcp.as_raw_fd();
+        let udp_fd = udp.as_raw_fd();
+        let server = Rc::new_cyclic(|weak| {
+            RefCell::new(Server {
+                opts,
+                bus,
+                tcp,
+                udp,
+                conns: HashMap::new(),
+                displays: HashMap::new(),
+                next_id: 1,
+                dispatching: None,
+                weak: weak.clone(),
+            })
+        });
+        let w = Rc::downgrade(&server);
+        glib_unix::unix_fd_add_local(tcp_fd, glib::IOCondition::IN, move |_, _| {
+            if let Some(s) = w.upgrade() {
+                s.borrow_mut().accept();
+            }
+            glib::ControlFlow::Continue
+        });
+        let w = Rc::downgrade(&server);
+        glib_unix::unix_fd_add_local(udp_fd, glib::IOCondition::IN, move |_, _| {
+            if let Some(s) = w.upgrade() {
+                s.borrow_mut().on_udp();
+            }
+            glib::ControlFlow::Continue
+        });
+        let w = Rc::downgrade(&server);
+        glib::timeout_add_local(Duration::from_secs(1), move || {
+            if let Some(s) = w.upgrade() {
+                s.borrow_mut().tick();
+            }
+            glib::ControlFlow::Continue
+        });
+        Ok(server)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    // Connections
+
+    fn accept(&mut self) {
+        loop {
+            let (stream, addr) = match self.tcp.accept() {
+                Ok(x) => x,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(e) => {
+                    log::warn!("accept: {e}");
+                    return;
+                }
+            };
+            let peer = proto::unmap(addr.ip());
+            if !proto::is_allowed(peer, &self.opts.allow) {
+                log::warn!("refused {peer}: not in an allowed network (see --allow)");
+                continue;
+            }
+            if self.conns.len() >= self.opts.max_clients * 2 {
+                log::warn!("refused {peer}: too many connections");
+                continue;
+            }
+            if stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            net::tune(&stream, addr.is_ipv6(), true);
+            let Ok(write_half) = stream.try_clone() else {
+                continue;
+            };
+            let id = self.next();
+            let w = self.weak.clone();
+            let watch = glib_unix::unix_fd_add_local(
+                stream.as_raw_fd(),
+                glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR,
+                move |_, _| match w.upgrade() {
+                    Some(s) => s.borrow_mut().on_readable(id),
+                    None => glib::ControlFlow::Break,
+                },
+            );
+            let conn = Conn {
+                stream,
+                peer,
+                nonce: net::random_hex(16),
+                reader: LineReader::default(),
+                out: Outbox::new(write_half),
+                last_seen: Instant::now(),
+                client_id: None,
+                mode: None,
+                udp_addr: None,
+                sent_ready: false,
+                watch: Some(watch),
+            };
+            log::info!("client {peer} connected (#{id})");
+            conn.send(&Msg::Welcome {
+                v: proto::PROTOCOL_VERSION,
+                nonce: conn.nonce.clone(),
+                udp: self.opts.port,
+            });
+            self.conns.insert(id, conn);
+        }
+    }
+
+    fn on_readable(&mut self, id: u64) -> glib::ControlFlow {
+        self.dispatching = Some(id);
+        let flow = self.read_conn(id);
+        self.dispatching = None;
+        flow
+    }
+
+    fn read_conn(&mut self, id: u64) -> glib::ControlFlow {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return glib::ControlFlow::Break;
+        };
+        let mut buf = [0u8; 65536];
+        let n = match conn.stream.read(&mut buf) {
+            Ok(0) => {
+                self.close_conn(id, "peer closed", false);
+                return glib::ControlFlow::Break;
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => {
+                return glib::ControlFlow::Continue;
+            }
+            Err(e) => {
+                self.close_conn(id, &format!("recv: {e}"), false);
+                return glib::ControlFlow::Break;
+            }
+        };
+        conn.last_seen = Instant::now();
+        let msgs = match conn.reader.feed(&buf[..n]) {
+            Ok(m) => proto::coalesce_motion(m),
+            Err(e) => {
+                conn.send(&Msg::Error { msg: e.to_string() });
+                self.close_conn(id, &format!("protocol: {e}"), false);
+                return glib::ControlFlow::Break;
+            }
+        };
+        for msg in msgs {
+            self.handle(id, msg);
+            if !self.conns.contains_key(&id) {
+                return glib::ControlFlow::Break;
+            }
+        }
+        glib::ControlFlow::Continue
+    }
+
+    /// Remove a connection. Its monitor waits for the grace period unless the
+    /// client said goodbye.
+    fn close_conn(&mut self, id: u64, reason: &str, bye: bool) {
+        let Some(mut conn) = self.conns.remove(&id) else {
+            return;
+        };
+        log::info!("client {} gone (#{id}): {reason}", conn.peer);
+        if let Some(w) = conn.watch.take() {
+            // Returning Break from its own callback removes the watch.
+            if self.dispatching != Some(id) {
+                w.remove();
+            }
+        }
+        conn.out.close();
+        let _ = conn.stream.shutdown(Shutdown::Both);
+        let Some(cid) = conn.client_id else { return };
+        let grace = self.opts.grace_secs;
+        let Some(d) = self.displays.get_mut(&cid) else {
+            return;
+        };
+        if d.conn != Some(id) {
+            return;
+        }
+        d.conn = None;
+        d.set_target(None);
+        if bye || grace == 0 {
+            self.teardown(
+                &cid,
+                if bye {
+                    "client said goodbye"
+                } else {
+                    "client left"
+                },
+            );
+            return;
+        }
+        log::info!("keeping the monitor of {cid} for {grace}s in case the client comes back");
+        let w = self.weak.clone();
+        let generation = d.generation;
+        let key = cid.clone();
+        d.grace = Some(glib::timeout_add_seconds_local(grace, move || {
+            if let Some(s) = w.upgrade() {
+                s.borrow_mut().grace_expired(&key, generation);
+            }
+            glib::ControlFlow::Break
+        }));
+    }
+
+    fn grace_expired(&mut self, cid: &str, generation: u64) {
+        let Some(d) = self.displays.get_mut(cid) else {
+            return;
+        };
+        if d.generation != generation {
+            return;
+        }
+        // The source is finishing on its own.
+        let _ = d.grace.take();
+        if d.conn.is_none() {
+            self.teardown(cid, "grace period over");
+        }
+    }
+
+    fn teardown(&mut self, cid: &str, reason: &str) {
+        if let Some(mut d) = self.displays.remove(cid) {
+            log::info!("removing the virtual monitor of {cid}: {reason}");
+            d.stop();
+        }
+    }
+
+    fn on_udp(&mut self) {
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, addr) = match self.udp.recv_from(&mut buf) {
+                Ok(x) => x,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(e) => {
+                    log::debug!("udp recv: {e}");
+                    return;
+                }
+            };
+            let Some(nonce) = proto::parse_punch(&buf[..n]) else {
+                continue;
+            };
+            let Some((&id, conn)) = self.conns.iter_mut().find(|(_, c)| c.nonce == nonce) else {
+                continue;
+            };
+            if proto::unmap(addr.ip()) != conn.peer {
+                log::warn!(
+                    "punch from {} does not match client {}",
+                    addr.ip(),
+                    conn.peer
+                );
+                continue;
+            }
+            conn.last_seen = Instant::now();
+            if conn.udp_addr == Some(addr) {
+                continue;
+            }
+            conn.udp_addr = Some(addr);
+            log::info!("video for #{id} goes to {addr}");
+            if let Some(cid) = conn.client_id.clone()
+                && let Some(d) = self.displays.get_mut(&cid)
+                && d.conn == Some(id)
+            {
+                d.set_target(Some(addr));
+            }
+            self.maybe_ready(id);
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let dead: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| now - c.last_seen > LIVENESS_TIMEOUT)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in dead {
+            self.close_conn(id, "no traffic", false);
+        }
+    }
+
+    // Displays
+
+    fn ensure_display(&mut self, id: u64) {
+        let Some(conn) = self.conns.get(&id) else {
+            return;
+        };
+        let (Some(cid), Some((w, h, hz))) = (conn.client_id.clone(), conn.mode) else {
+            return;
+        };
+        // An older connection of the same client is a zombie now.
+        let stale: Vec<u64> = self
+            .conns
+            .iter()
+            .filter(|(other, c)| **other != id && c.client_id.as_deref() == Some(cid.as_str()))
+            .map(|(&other, _)| other)
+            .collect();
+        for other in stale {
+            self.close_conn(other, "replaced by a new connection", false);
+        }
+        let udp_addr = self.conns.get(&id).and_then(|c| c.udp_addr);
+        if let Some(d) = self.displays.get_mut(&cid) {
+            if (d.width, d.height) == (w, h) && (d.refresh - hz).abs() < 0.5 {
+                log::info!("reusing the virtual monitor {w}x{h} of {cid}");
+                if let Some(g) = d.grace.take() {
+                    g.remove();
+                }
+                d.conn = Some(id);
+                d.paused = false;
+                d.set_target(udp_addr);
+                self.maybe_ready(id);
+                return;
+            }
+            self.teardown(&cid, "size changed");
+        }
+        if self.displays.len() >= self.opts.max_clients {
+            self.fail_conn(
+                id,
+                &format!(
+                    "this server allows {} monitors at a time",
+                    self.opts.max_clients
+                ),
+            );
+            return;
+        }
+        let generation = self.next();
+        let (w1, w2) = (self.weak.clone(), self.weak.clone());
+        let (k1, k2) = (cid.clone(), cid.clone());
+        let vm = VirtualMonitor::start(
+            &self.bus,
+            w,
+            h,
+            hz,
+            move |node| {
+                let w = w1.clone();
+                let key = k1.clone();
+                // Leave the D-Bus callback before touching the server.
+                glib::idle_add_local_once(move || {
+                    if let Some(s) = w.upgrade() {
+                        s.borrow_mut().display_node(&key, generation, node);
+                    }
+                });
+            },
+            move || {
+                let w = w2.clone();
+                let key = k2.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(s) = w.upgrade() {
+                        s.borrow_mut().display_failed(
+                            &key,
+                            generation,
+                            "mutter closed the session",
+                        );
+                    }
+                });
+            },
+        );
+        match vm {
+            Ok(vm) => {
+                self.displays.insert(
+                    cid,
+                    Display {
+                        generation,
+                        width: w,
+                        height: h,
+                        refresh: hz,
+                        vm: Some(vm),
+                        pipeline: None,
+                        bus_watch: None,
+                        hold: Arc::new(AtomicBool::new(true)),
+                        enc: None,
+                        sink: None,
+                        ready: false,
+                        target: udp_addr,
+                        paused: false,
+                        open: false,
+                        last_keyframe: None,
+                        grace: None,
+                        conn: Some(id),
+                    },
+                );
+            }
+            Err(e) => {
+                log::error!("cannot create the virtual monitor: {e}");
+                self.fail_conn(id, &format!("mutter: {e}"));
+            }
+        }
+    }
+
+    fn fail_conn(&mut self, id: u64, reason: &str) {
+        if let Some(conn) = self.conns.get(&id) {
+            conn.send(&Msg::Error {
+                msg: reason.to_string(),
+            });
+        }
+        self.close_conn(id, reason, true);
+    }
+
+    fn display_node(&mut self, cid: &str, generation: u64, node: u32) {
+        let Some(d) = self.displays.get_mut(cid) else {
+            return;
+        };
+        if d.generation != generation || d.pipeline.is_some() {
+            return;
+        }
+        let settings = SenderSettings {
+            codec: self.opts.codec,
+            bitrate_kbps: self.opts.bitrate_kbps,
+            fps: d.refresh,
+            target_usage: self.opts.target_usage,
+            keepalive_ms: 100,
+        };
+        let desc = media::sender_description(node, &settings);
+        log::debug!("sender pipeline: {desc}");
+        let built = (|| -> anyhow::Result<()> {
+            let pipeline = gst::parse::launch(&desc)?
+                .downcast::<gst::Pipeline>()
+                .map_err(|_| anyhow::anyhow!("not a pipeline"))?;
+            let sink = pipeline
+                .by_name("sink")
+                .ok_or_else(|| anyhow::anyhow!("no sink"))?;
+            let fd: OwnedFd = self.udp.try_clone()?.into();
+            sink.set_property("socket", gio::Socket::from_fd(fd)?);
+            let w = self.weak.clone();
+            let key = cid.to_string();
+            let bus_watch = pipeline.bus().unwrap().add_watch_local(move |_, msg| {
+                if let Some(s) = w.upgrade() {
+                    s.borrow_mut().display_bus(&key, generation, msg);
+                }
+                glib::ControlFlow::Continue
+            })?;
+            let hold = d.hold.clone();
+            pipeline
+                .by_name("src")
+                .and_then(|src| src.static_pad("src"))
+                .ok_or_else(|| anyhow::anyhow!("no source pad"))?
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    if hold.load(Ordering::Relaxed) {
+                        gst::PadProbeReturn::Drop
+                    } else {
+                        gst::PadProbeReturn::Ok
+                    }
+                });
+            d.enc = pipeline.by_name("enc");
+            d.sink = Some(sink);
+            d.bus_watch = Some(bus_watch);
+            pipeline.set_state(gst::State::Playing)?;
+            d.pipeline = Some(pipeline);
+            Ok(())
+        })();
+        if let Err(e) = built {
+            log::error!("cannot start the pipeline: {e}");
+            self.display_failed(cid, generation, &format!("pipeline: {e}"));
+            return;
+        }
+        d.ready = true;
+        let target = d.target;
+        d.set_target(target);
+        if let Some(id) = d.conn {
+            self.maybe_ready(id);
+        }
+    }
+
+    fn display_bus(&mut self, cid: &str, generation: u64, msg: &gst::Message) {
+        use gst::MessageView;
+        match msg.view() {
+            MessageView::Error(err) => {
+                let src = msg.src().map(|s| s.name().to_string()).unwrap_or_default();
+                log::error!(
+                    "pipeline error from {src}: {} ({:?})",
+                    err.error(),
+                    err.debug()
+                );
+                let reason = err.error().to_string();
+                let w = self.weak.clone();
+                let key = cid.to_string();
+                glib::idle_add_local_once(move || {
+                    if let Some(s) = w.upgrade() {
+                        s.borrow_mut().display_failed(&key, generation, &reason);
+                    }
+                });
+            }
+            MessageView::Warning(warn) => {
+                let src = msg.src().map(|s| s.name().to_string()).unwrap_or_default();
+                log::warn!("pipeline warning from {src}: {}", warn.error());
+            }
+            MessageView::Latency(_) => {
+                if let Some(p) = self.displays.get(cid).and_then(|d| d.pipeline.as_ref()) {
+                    let _ = p.recalculate_latency();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn display_failed(&mut self, cid: &str, generation: u64, reason: &str) {
+        let Some(d) = self.displays.get(cid) else {
+            return;
+        };
+        if d.generation != generation {
+            return;
+        }
+        let conn = d.conn;
+        self.teardown(cid, reason);
+        if let Some(id) = conn {
+            self.fail_conn(id, reason);
+        }
+    }
+
+    fn maybe_ready(&mut self, id: u64) {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        if conn.sent_ready || conn.udp_addr.is_none() {
+            return;
+        }
+        let Some(cid) = conn.client_id.as_deref() else {
+            return;
+        };
+        let Some(d) = self.displays.get_mut(cid) else {
+            return;
+        };
+        if !d.ready || d.conn != Some(id) {
+            return;
+        }
+        conn.sent_ready = true;
+        conn.send(&Msg::Ready {
+            codec: self.opts.codec.name.to_string(),
+            w: d.width,
+            h: d.height,
+        });
+        d.force_keyframe(true);
+    }
+
+    // Messages
+
+    fn display_of(&mut self, id: u64) -> Option<&mut Display> {
+        let cid = self.conns.get(&id)?.client_id.as_deref()?;
+        self.displays.get_mut(cid).filter(|d| d.conn == Some(id))
+    }
+
+    fn handle(&mut self, id: u64, msg: Msg) {
+        log::trace!("#{id} <- {msg:?}");
+        match msg {
+            Msg::Hello {
+                v,
+                w,
+                h,
+                hz,
+                id: client_id,
+            } => {
+                let Some(conn) = self.conns.get_mut(&id) else {
+                    return;
+                };
+                if conn.mode.is_some() {
+                    return;
+                }
+                match proto::validate_hello(v, w, h, hz) {
+                    Ok(mode) => {
+                        let cid = if client_id.is_empty() || client_id.len() > 64 {
+                            conn.peer.to_string()
+                        } else {
+                            client_id
+                        };
+                        log::info!(
+                            "client {} ({cid}) wants {}x{}@{:.2}",
+                            conn.peer,
+                            mode.0,
+                            mode.1,
+                            mode.2
+                        );
+                        conn.client_id = Some(cid);
+                        conn.mode = Some(mode);
+                        self.ensure_display(id);
+                    }
+                    Err(e) => self.fail_conn(id, &e.to_string()),
+                }
+            }
+            Msg::Ping { id: ping } => {
+                if let Some(conn) = self.conns.get(&id) {
+                    conn.send(&Msg::Pong { id: ping });
+                }
+            }
+            Msg::Bye => {
+                if let Some(cid) = self.conns.get(&id).and_then(|c| c.client_id.clone())
+                    && self.displays.get(&cid).is_some_and(|d| d.conn == Some(id))
+                {
+                    self.teardown(&cid, "client said goodbye");
+                }
+                self.close_conn(id, "goodbye", true);
+            }
+            Msg::Keyframe => {
+                if let Some(d) = self.display_of(id) {
+                    d.force_keyframe(false);
+                }
+            }
+            Msg::Pause => {
+                if let Some(d) = self.display_of(id) {
+                    d.set_paused(true);
+                }
+            }
+            Msg::Resume => {
+                if let Some(d) = self.display_of(id) {
+                    d.set_paused(false);
+                }
+            }
+            input => {
+                let Some(d) = self.display_of(id) else { return };
+                let Some(vm) = d.vm.as_ref().filter(|_| d.ready) else {
+                    return;
+                };
+                match input {
+                    Msg::Motion { x, y } => vm.motion(x, y),
+                    Msg::Button { b, p } => vm.button(b, p),
+                    Msg::Key { k, p } => vm.key(k, p),
+                    Msg::Scroll { dx, dy, f } => vm.axis(dx, dy, f),
+                    Msg::ScrollDiscrete { a, n } => vm.axis_discrete(a, n),
+                    other => log::debug!("ignoring {other:?}"),
+                }
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let ids: Vec<u64> = self.conns.keys().copied().collect();
+        for id in ids {
+            self.close_conn(id, "server stopping", true);
+        }
+        let cids: Vec<String> = self.displays.keys().cloned().collect();
+        for cid in cids {
+            self.teardown(&cid, "server stopping");
+        }
+    }
+}
+
+pub fn run(opts: ServeOptions) -> anyhow::Result<()> {
+    gst::init()?;
+    let main_loop = glib::MainLoop::new(None, false);
+    let server = Server::new(opts)?;
+    for sig in [libc_sigint(), libc_sigterm()] {
+        let s = server.clone();
+        let l = main_loop.clone();
+        glib_unix::unix_signal_add_local(sig, move || {
+            s.borrow_mut().shutdown();
+            l.quit();
+            glib::ControlFlow::Break
+        });
+    }
+    main_loop.run();
+    Ok(())
+}
+
+const fn libc_sigint() -> i32 {
+    2
+}
+
+const fn libc_sigterm() -> i32 {
+    15
+}

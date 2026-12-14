@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# End-to-end test against a nested, headless mutter on its own D-Bus session,
+# so the desktop you are sitting at is not touched.
+#
+#   scripts/e2e.sh [path/to/tonari]
+#
+# Needs mutter and a VA-API capable GPU. Build first:
+#   cargo build --release --bins --examples
+set -euo pipefail
+
+TONARI=$(realpath "${1:-${CARGO_TARGET_DIR:-target}/release/tonari}")
+LOGGER=$(dirname "$TONARI")/examples/input-logger
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/tonari-e2e.XXXXXX")
+PORT=${TONARI_E2E_PORT:-7391}
+# shellcheck disable=SC2046 # one word per job
+trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null' EXIT
+
+if [ -z "${TONARI_E2E_INNER:-}" ]; then
+    export TONARI_E2E_INNER=1 TONARI_E2E_WORK=$WORK
+    exec dbus-run-session -- "$0" "$TONARI"
+fi
+WORK=$TONARI_E2E_WORK
+echo "work dir: $WORK"
+
+# Keep the nested session away from the real one.
+unset DISPLAY
+export WAYLAND_DISPLAY=tonari-e2e-$$ GTK_A11Y=none
+mutter --headless --wayland --no-x11 --wayland-display="$WAYLAND_DISPLAY" >"$WORK/mutter.log" 2>&1 &
+for _ in $(seq 50); do
+    gdbus introspect --session --dest org.gnome.Mutter.RemoteDesktop --object-path /org/gnome/Mutter/RemoteDesktop >/dev/null 2>&1 && break
+    sleep 0.1
+done
+
+GST_DEBUG=${TONARI_E2E_GST_DEBUG:-1} "$TONARI" -v serve --listen 127.0.0.1 --allow 127.0.0.1 --port "$PORT" --grace 30 >"$WORK/server.log" 2>&1 &
+sleep 0.5
+
+echo "== 1. video: create the monitor and keep it"
+"$TONARI" probe 127.0.0.1 --port "$PORT" --size 1280x720 --seconds 3 --keep
+
+echo "== 2. a window on the virtual monitor"
+GDK_BACKEND=wayland "$LOGGER" "$WORK/input.log" >"$WORK/logger.out" 2>&1 &
+LOGGER_PID=$!
+for _ in $(seq 50); do grep -q ready "$WORK/input.log" 2>/dev/null && break; sleep 0.1; done
+sleep "${TONARI_E2E_SETTLE:-1}"
+
+echo "== 3. reconnect, send input, save a frame"
+"$TONARI" probe 127.0.0.1 --port "$PORT" --size 1280x720 --seconds 3 --keep --input-test --snapshot "$WORK/frame.png"
+sleep 0.5
+kill "$LOGGER_PID" 2>/dev/null || true
+
+echo "== 4. latency: an app that paints the clock on every frame"
+GDK_BACKEND=wayland "$LOGGER" "$WORK/clock.log" --clock >"$WORK/clock.out" 2>&1 &
+for _ in $(seq 50); do grep -q ready "$WORK/clock.log" 2>/dev/null && break; sleep 0.1; done
+sleep 1
+"$TONARI" probe 127.0.0.1 --port "$PORT" --size 1280x720 --seconds "${TONARI_E2E_SECONDS:-5}" --latency | tee "$WORK/latency.txt"
+sleep 0.5
+
+echo "== input seen by the window"
+cat "$WORK/input.log"
+fail=0
+grep -q "button 1" "$WORK/input.log" || { echo "FAIL: no click"; fail=1; }
+for k in t o n a r i Return; do
+    grep -qx "key $k" "$WORK/input.log" || { echo "FAIL: key $k missing"; fail=1; }
+done
+grep -q "scroll" "$WORK/input.log" || { echo "FAIL: no scroll"; fail=1; }
+[ -s "$WORK/frame.png" ] || { echo "FAIL: no frame saved"; fail=1; }
+grep -q "^latency" "$WORK/latency.txt" && ! grep -q "no clock barcode" "$WORK/latency.txt" || { echo "FAIL: no latency samples"; fail=1; }
+grep -q "removing the virtual monitor" "$WORK/server.log" || { echo "FAIL: monitor not removed after goodbye"; fail=1; }
+if [ $fail = 0 ]; then echo "e2e: ok"; else echo "e2e: FAILED (logs in $WORK)"; fi
+exit $fail

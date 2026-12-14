@@ -1,0 +1,86 @@
+//! A fullscreen window that appends every key, click and scroll it receives
+//! to a file. scripts/e2e.sh runs it inside a nested mutter.
+//!
+//!     cargo run --example input-logger -- /tmp/input.log [--clock]
+//!
+//! With --clock it also redraws every frame and paints the current
+//! CLOCK_MONOTONIC time in milliseconds as a 32-bit barcode along the top
+//! edge, which `tonari probe --latency` reads back from the decoded video.
+
+use std::io::Write;
+
+use gtk4::prelude::*;
+use gtk4::{gdk, glib};
+
+fn main() -> glib::ExitCode {
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: input-logger FILE [--clock]");
+    let clock = std::env::args().any(|a| a == "--clock");
+    let app = gtk4::Application::builder()
+        .application_id("io.github.hjosugi.tonari.InputLogger")
+        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.connect_activate(move |app| {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .expect("open log"),
+        ));
+        let window = gtk4::ApplicationWindow::builder()
+            .application(app)
+            .title("input-logger")
+            .build();
+        if clock {
+            let area = gtk4::DrawingArea::new();
+            area.set_draw_func(|_, cr, w, _h| {
+                cr.set_source_rgb(0.5, 0.5, 0.5);
+                let _ = cr.paint();
+                let ms = (glib::monotonic_time() / 1000) as u32;
+                let block = f64::from(w) / 40.0;
+                for bit in 0..32 {
+                    let on = ms >> (31 - bit) & 1 == 1;
+                    let v = if on { 1.0 } else { 0.0 };
+                    cr.set_source_rgb(v, v, v);
+                    cr.rectangle(f64::from(bit) * block, 0.0, block, block);
+                    let _ = cr.fill();
+                }
+            });
+            area.add_tick_callback(|w, _| {
+                w.queue_draw();
+                glib::ControlFlow::Continue
+            });
+            window.set_child(Some(&area));
+        } else {
+            window.set_child(Some(&gtk4::Label::new(Some("tonari input logger"))));
+        }
+        let ctrl = gtk4::EventControllerLegacy::new();
+        let l = log.clone();
+        ctrl.connect_event(move |_, ev| {
+            let line = match ev.event_type() {
+                gdk::EventType::KeyPress => ev
+                    .downcast_ref::<gdk::KeyEvent>()
+                    .map(|k| format!("key {}", k.keyval().name().unwrap_or_default())),
+                gdk::EventType::ButtonPress => ev.downcast_ref::<gdk::ButtonEvent>().map(|b| {
+                    let (x, y) = ev.position().unwrap_or_default();
+                    format!("button {} at {x:.0},{y:.0}", b.button())
+                }),
+                gdk::EventType::Scroll => ev
+                    .downcast_ref::<gdk::ScrollEvent>()
+                    .map(|s| format!("scroll {:?}", s.direction())),
+                _ => None,
+            };
+            if let Some(line) = line {
+                let _ = writeln!(l.borrow_mut(), "{line}");
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(ctrl);
+        window.fullscreen();
+        window.present();
+        let _ = writeln!(log.borrow_mut(), "ready");
+    });
+    app.run_with_args::<&str>(&[])
+}
