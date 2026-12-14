@@ -13,7 +13,7 @@ jobs:
     # 1.24 and glibc 2.39 also runs on newer distributions.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install GTK 4 and GStreamer development files
         run: |
           sudo apt-get update

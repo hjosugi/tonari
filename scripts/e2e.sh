@@ -64,7 +64,7 @@ for k in t o n a r i Return; do
 done
 grep -q "scroll" "$WORK/input.log" || { echo "FAIL: no scroll"; fail=1; }
 [ -s "$WORK/frame.png" ] || { echo "FAIL: no frame saved"; fail=1; }
-grep -q "^latency" "$WORK/latency.txt" && ! grep -q "no clock barcode" "$WORK/latency.txt" || { echo "FAIL: no latency samples"; fail=1; }
+if ! grep -q "^latency (" "$WORK/latency.txt"; then echo "FAIL: no latency samples"; fail=1; fi
 grep -q "removing the virtual monitor" "$WORK/server.log" || { echo "FAIL: monitor not removed after goodbye"; fail=1; }
 if [ $fail = 0 ]; then echo "e2e: ok"; else echo "e2e: FAILED (logs in $WORK)"; fi
 exit $fail
