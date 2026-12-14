@@ -9,7 +9,7 @@
 set -euo pipefail
 
 TONARI=$(realpath "${1:-${CARGO_TARGET_DIR:-target}/release/tonari}")
-LOGGER=$(dirname "$TONARI")/examples/input-logger
+LOGGER=${TONARI_E2E_LOGGER:-$(dirname "$TONARI")/examples/input-logger}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/tonari-e2e.XXXXXX")
 PORT=${TONARI_E2E_PORT:-7391}
 # shellcheck disable=SC2046 # one word per job
