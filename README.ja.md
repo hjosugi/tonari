@@ -78,6 +78,21 @@ tonari connect my-desktop          # ホスト名、IP アドレス、Tailscale 
 host = my-desktop
 ```
 
+例: 隣の機械 E14 (ThinkPad X13) を既定にする (hjosugi/dotfiles の knowledge メモ 2026-12-14-tonari-virtual-monitor.md 参照):
+
+```ini
+# ~/.config/tonari/config
+[client]
+host = e14
+```
+
+```sh
+tonari probe e14 --seconds 5   # ウィンドウなしの疎通・fps・RTT 確認
+tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元に戻る)
+```
+
+`tonari probe` はウィンドウを開かずにフレームレートと往復時間を出すので、まずこれで確認します。
+
 ウィンドウは 1 枚目のモニターに全画面で開き、新しくできたリモートのモニターを映します。配置はサーバー側の「ディスプレイ」設定で、ほかのモニターと同じように変えられます。
 
 | キー (クライアント) | 動作 |

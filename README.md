@@ -102,6 +102,23 @@ Set a default host to start it from the app grid or a shortcut:
 host = my-desktop
 ```
 
+Example: the neighboring machine E14 (ThinkPad X13) as the default, per the
+knowledge note in hjosugi/dotfiles (2026-12-14-tonari-virtual-monitor.md):
+
+```ini
+# ~/.config/tonari/config
+[client]
+host = e14
+```
+
+```sh
+tonari probe e14 --seconds 5   # windowless connectivity, fps and RTT check
+tonari connect                 # fullscreen; Ctrl+Alt+Shift+D returns to this PC
+```
+
+`tonari probe` opens no window and prints frame rate and round-trip time, so
+run it first to verify connectivity.
+
 The window opens fullscreen on the first monitor and shows the new remote
 monitor. Arrange it in the server's display settings like any other monitor.
 

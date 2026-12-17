@@ -20,7 +20,17 @@ esac
 REPO=hjosugi/tonari
 BIN_DIR=${TONARI_BIN_DIR:-$HOME/.local/bin}
 ARCH=$(uname -m)
-[ "$ARCH" = x86_64 ] || { echo "no prebuilt binary for $ARCH; build from source with cargo" >&2; exit 1; }
+case "$ARCH" in
+    x86_64) ;;
+    aarch64)
+        echo "no prebuilt binary for $ARCH; install via AUR or build from source with cargo" >&2
+        exit 1
+        ;;
+    *)
+        echo "no prebuilt binary for $ARCH; build from source with cargo" >&2
+        exit 1
+        ;;
+esac
 
 need_pkgs() {
     # Print the packages from "$@" that are not installed yet.
