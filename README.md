@@ -67,25 +67,57 @@ spikes. A cable (even USB Ethernet adapters) is the single biggest improvement.
 
 `tonari doctor` checks all of this and names the package to install.
 
-## Install
+## Install, update, uninstall
 
-Prebuilt binary (x86_64), dependencies through pacman, apt or dnf:
+tonari supports **Linux (x86_64) only**. Windows and macOS are not supported
+(it depends on GNOME/mutter, GTK 4, GStreamer and VA-API).
+
+### Install (x86_64)
+
+Prebuilt binary, dependencies through pacman, apt or dnf:
 
 ```sh
-# on the GNOME machine
+# on the GNOME machine (server: gains a monitor)
 curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- server
-# on the PC that lends its screen
+# on the PC that lends its screen (client, e.g. E14)
 curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- client
 ```
 
-`server` installs and starts a systemd user service (`tonari.service`, tied
-to the graphical session). `client` adds a desktop entry.
+Installs to `~/.local/bin/tonari`. `server` installs a systemd user service;
+`client` adds a desktop entry.
 
 From source (Rust 1.92+, GTK 4 and GStreamer development files):
 
 ```sh
 cargo install --git https://github.com/hjosugi/tonari
 tonari setup server   # or: tonari setup client
+```
+
+### Update
+
+Run the same install command again; it replaces the binary with the latest
+release.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- server   # or: client
+```
+
+### Uninstall
+
+```sh
+# server role: stop and disable the service
+systemctl --user disable --now tonari.service
+
+# server role: remove the service unit
+rm -f ~/.config/systemd/user/tonari.service
+systemctl --user daemon-reload
+
+# client role: remove the desktop entry
+rm -f ~/.local/share/applications/io.github.hjosugi.tonari.desktop
+
+# remove the binary, config and state (both roles)
+rm -f ~/.local/bin/tonari
+rm -rf ~/.config/tonari ~/.local/state/tonari
 ```
 
 ## Use
@@ -165,6 +197,11 @@ by default because on a shared machine another user could connect to it.
 If the server runs firewalld, open the port where the client arrives from,
 for example `sudo firewall-cmd --zone=trusted --add-interface=tailscale0 --permanent`
 or `--add-port=7290/tcp --add-port=7290/udp`.
+
+**Only the Tailscale path is secure.** Traffic from an allowed LAN is not
+encrypted. Application-layer encryption (#11), audit logging (#12) and FIPS
+140-2/3 compliance (#13) are open issues. Do not deploy tonari in environments
+with strict requirements (government etc.) until those land.
 
 ## Troubleshooting
 

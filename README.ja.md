@@ -44,24 +44,53 @@ tonari は、ある Linux PC の画面・キーボード・マウスを、隣の
 
 `tonari doctor` がこれらを確認し、足りないパッケージ名を表示します。
 
-## 入れ方
+## インストール・アップデート・アンインストール
 
-ビルド済みバイナリ (x86_64)。依存は pacman、apt、dnf で入れます。
+tonari は **Linux (x86_64) のみ** 対応です。Windows/Mac は未対応 (GNOME/mutter＋GTK 4＋GStreamer＋VA-API 依存のため)。
+
+### インストール (x86_64)
 
 ```sh
-# GNOME 機で
+# GNOME 機 (モニターが増える側、サーバー)
 curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- server
-# 画面を貸す PC で
+
+# 画面を貸す PC (クライアント、E14 など)
 curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- client
 ```
 
-`server` は systemd のユーザーサービス (`tonari.service`、グラフィカルセッションと連動) を入れて起動します。`client` はアプリ一覧に項目を足します。
+`~/.local/bin/tonari` に入ります。`server` は systemd ユーザーサービスを、`client` はアプリ一覧に項目を足します。
 
-ソースから (Rust 1.92 以降と、GTK 4・GStreamer の開発用ファイルが必要):
+ソースから入れる場合 (Rust 1.92+、GTK 4・GStreamer 開発ファイル必要):
 
 ```sh
 cargo install --git https://github.com/hjosugi/tonari
 tonari setup server   # または tonari setup client
+```
+
+### アップデート
+
+同じインストールコマンドをもう一度実行すれば、最新リリースに入れ替わります。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- server   # または client
+```
+
+### アンインストール
+
+```sh
+# サーバー役: サービスを止めて無効化
+systemctl --user disable --now tonari.service
+
+# サーバー役: サービスユニットを削除
+rm -f ~/.config/systemd/user/tonari.service
+systemctl --user daemon-reload
+
+# クライアント役: アプリ一覧の項目を削除
+rm -f ~/.local/share/applications/io.github.hjosugi.tonari.desktop
+
+# 本体・設定・状態を削除 (両役共通)
+rm -f ~/.local/bin/tonari
+rm -rf ~/.config/tonari ~/.local/state/tonari
 ```
 
 ## 使い方
@@ -127,6 +156,8 @@ tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元�
 サーバーが受け付けるのは Tailscale のアドレス (100.64.0.0/10、fd7a:115c:a1e0::/48) だけです。ほかは `--allow` か `[server] allow` で足したネットワークに限ります。Tailscale は両端を認証し、通信を暗号化します。LAN を許可した場合の通信は**暗号化されません**。読める人には画面もキー入力も見えるので、信頼できるネットワークだけを許可してください。ループバックも既定では許可しません。共有の機械では、ほかのユーザーが接続できてしまうためです。
 
 サーバーで firewalld が動いているなら、クライアントが来るインターフェースでポートを開けます。例: `sudo firewall-cmd --zone=trusted --add-interface=tailscale0 --permanent`、または `--add-port=7290/tcp --add-port=7290/udp`。
+
+**安全なのは Tailscale 経由だけです。** LAN を許可した場合の通信は暗号化されません。アプリ層の暗号化 (#11)、監査ログ (#12)、FIPS 140-2/3 準拠 (#13) は今後の課題です。官公庁など厳格な要件のある環境では、現状では導入しないでください。
 
 ## 困ったとき
 
