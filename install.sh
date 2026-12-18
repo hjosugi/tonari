@@ -101,9 +101,15 @@ curl -fsSL "$URL" -o "$TMP/tonari.tar.gz"
 curl -fsSL "$URL.sha256" -o "$TMP/checksum"
 expected=$(awk 'NR == 1 {print $1}' "$TMP/checksum")
 actual=$(sha256sum "$TMP/tonari.tar.gz" | awk '{print $1}')
-[ -n "$actual" ] && [ "$actual" = "$expected" ] || { echo "checksum mismatch" >&2; exit 1; }
+if [ -z "$actual" ] || [ "$actual" != "$expected" ]; then
+    echo "checksum mismatch" >&2
+    exit 1
+fi
 tar -xzf "$TMP/tonari.tar.gz" -C "$TMP" ./tonari
-[ -f "$TMP/tonari" ] && [ ! -L "$TMP/tonari" ] || { echo "invalid package" >&2; exit 1; }
+if [ ! -f "$TMP/tonari" ] || [ -L "$TMP/tonari" ]; then
+    echo "invalid package" >&2
+    exit 1
+fi
 if [ -n "$ROLE" ]; then install_deps; fi
 mkdir -p "$BIN_DIR"
 staged=$(mktemp "$BIN_DIR/.tonari.XXXXXXXX")

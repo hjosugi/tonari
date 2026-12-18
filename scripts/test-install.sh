@@ -37,7 +37,8 @@ unit=$XDG_CONFIG_HOME/systemd/user/tonari.service
 entry=$XDG_DATA_HOME/applications/io.github.hjosugi.tonari.desktop
 
 ./install.sh client >/dev/null
-[ -s "$entry" ] && [ -x "$bin" ] || exit 1
+[ -s "$entry" ]
+[ -x "$bin" ]
 pin=$("$bin" identity)
 echo '[client]' > "$cfg/config"
 ./update.sh >/dev/null
@@ -56,7 +57,8 @@ echo bad > "$work/test.sha256"
 if ./update.sh >/dev/null 2>&1; then exit 1; fi
 [ "$pin" = "$("$bin" identity)" ]
 "$bin" uninstall --keep-data
-[ -s "$cfg/identity.pem" ] && [ -s "$cfg/config" ] || exit 1
+[ -s "$cfg/identity.pem" ]
+[ -s "$cfg/config" ]
 for file in "$unit" "$entry" "$bin"; do [ ! -e "$file" ]; done
 grep -Fxq -- '--user disable --now tonari.service' "$work/service.log"
 sha256sum "$work/test.tar.gz" > "$work/test.sha256"
