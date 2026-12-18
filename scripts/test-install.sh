@@ -40,11 +40,22 @@ entry=$XDG_DATA_HOME/applications/io.github.hjosugi.tonari.desktop
 [ -s "$entry" ]
 [ -x "$bin" ]
 pin=$("$bin" identity)
-echo '[client]' > "$cfg/config"
+printf '[client]\nhost = e14\n[server]\nallow = 127.0.0.1\n' > "$cfg/config"
+./pair.sh client e14 "$pin"
+other=$(printf '%064d' 1)
+if ./pair.sh client e14 "$other" 2>/dev/null; then exit 1; fi
+if ./pair.sh server invalid 2>/dev/null; then exit 1; fi
+grep -Fxq "e14 = $pin" "$cfg/config"
 ./update.sh >/dev/null
 if grep -q tonari.service "$work/service.log" 2>/dev/null; then exit 1; fi
 ./install.sh server >/dev/null
 [ -s "$unit" ]
+./pair.sh server "$pin"
+./pair.sh server "$other"
+./pair.sh server "$pin"
+grep -Fxq "clients = $pin, $other" "$cfg/config"
+grep -Fxq 'allow = 127.0.0.1' "$cfg/config"
+grep -Fxq 'host = e14' "$cfg/config"
 : > "$work/service.log"
 "$bin" update >/dev/null
 grep -Fxq -- '--user restart tonari.service' "$work/service.log"

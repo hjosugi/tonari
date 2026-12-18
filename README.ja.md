@@ -102,7 +102,16 @@ OS のパッケージ、journald の記録、その他のファイルは残り�
 相手の画面か検証済みの経路で確認します。秘密鍵を含む
 `~/.config/tonari/identity.pem` は端末間でコピーしないでください。
 
-それぞれの `~/.config/tonari/config` に下の設定を加えます。
+リポジトリまたは展開した配布物で次のコマンドを実行します。各変数には
+確認済みの相手の指紋を指定します。サーバーのユーザーサービスは登録時に再起動します。
+
+```sh
+./pair.sh server "$CLIENT_FINGERPRINT"       # サーバーで実行
+./pair.sh client e14 "$SERVER_FINGERPRINT"  # クライアントで実行
+tonari probe e14                            # 映像を確認
+```
+
+手動で登録する場合は、それぞれの `~/.config/tonari/config` に下の設定を加えます。
 山括弧の部分は相手の指紋 64 桁に置き換えます。
 
 ```ini

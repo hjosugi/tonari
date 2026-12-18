@@ -131,6 +131,18 @@ Run `tonari identity` on each machine. Verify the SHA-256 public key fingerprint
 in person or over an authenticated channel. Keep each private
 `~/.config/tonari/identity.pem` on its own machine.
 
+In the checkout or an unpacked release, supply verified fingerprints for
+the opposite ends. The server helper restarts the installed user service
+when its configuration changes.
+
+```sh
+./pair.sh server "$CLIENT_FINGERPRINT"       # on the server
+./pair.sh client e14 "$SERVER_FINGERPRINT"  # on the client
+tonari probe e14                            # on the client
+```
+
+#### Manual pairing
+
 Add these entries to the respective `~/.config/tonari/config` files, replacing
 each placeholder with the other machine's 64 hex digits.
 
