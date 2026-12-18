@@ -31,7 +31,14 @@ for _ in $(seq 50); do
     sleep 0.1
 done
 
-GST_DEBUG=${TONARI_E2E_GST_DEBUG:-1} "$TONARI" -v serve --listen 127.0.0.1 --allow 127.0.0.1 --port "$PORT" --grace 30 >"$WORK/server.log" 2>&1 &
+# Generate two independent identities and pin them before any connections.
+export XDG_CONFIG_HOME="$WORK/client" XDG_STATE_HOME="$WORK/state"
+client_pin=$("$TONARI" identity)
+server_pin=$(XDG_CONFIG_HOME="$WORK/server" "$TONARI" identity)
+printf '[peers]\n127.0.0.1 = %s\n' "$server_pin" > "$WORK/client/tonari/config"
+printf '[server]\nclients = %s\n' "$client_pin" > "$WORK/server/tonari/config"
+
+XDG_CONFIG_HOME="$WORK/server" GST_DEBUG=${TONARI_E2E_GST_DEBUG:-1} "$TONARI" -v serve --listen 127.0.0.1 --allow 127.0.0.1 --port "$PORT" --grace 30 >"$WORK/server.log" 2>&1 &
 sleep 0.5
 
 echo "== 1. video: create the monitor and keep it"

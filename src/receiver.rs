@@ -52,6 +52,7 @@ impl Receiver {
     pub fn new(
         codec: Codec,
         udp: &UdpSocket,
+        video: crate::crypto::Opener,
         sink: &str,
         on_event: impl Fn(ReceiverEvent) + 'static,
     ) -> anyhow::Result<Receiver> {
@@ -65,6 +66,34 @@ impl Receiver {
             .ok_or_else(|| anyhow::anyhow!("no src"))?;
         let fd: OwnedFd = udp.try_clone()?.into();
         src.set_property("socket", gio::Socket::from_fd(fd)?);
+
+        // Authenticate before the first RTP parser sees a byte. The UDP
+        // source pushes individual buffers; reject any unhandled buffer lists.
+        let video = std::sync::Mutex::new(video);
+        src.static_pad("src")
+            .unwrap()
+            .add_probe(
+                gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                move |_, info| {
+                    let Some(gst::PadProbeData::Buffer(buf)) = &mut info.data else {
+                        return gst::PadProbeReturn::Drop;
+                    };
+                    let packet = buf
+                        .map_readable()
+                        .ok()
+                        .and_then(|wire| video.lock().ok()?.open(&wire));
+                    let Some(packet) = packet else {
+                        return gst::PadProbeReturn::Drop;
+                    };
+                    let mut clear = gst::Buffer::from_mut_slice(packet);
+                    let dst = clear.get_mut().unwrap();
+                    dst.set_pts(buf.pts());
+                    dst.set_dts(buf.dts());
+                    *buf = clear;
+                    gst::PadProbeReturn::Ok
+                },
+            )
+            .ok_or_else(|| anyhow::anyhow!("cannot install video authentication"))?;
 
         // Events from streaming threads hop to the main loop over a channel.
         let (tx, rx) = async_channel::unbounded::<ReceiverEvent>();

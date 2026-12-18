@@ -3,6 +3,7 @@
 
 mod client;
 mod config;
+mod crypto;
 mod doctor;
 mod geometry;
 mod inputmap;
@@ -116,6 +117,8 @@ enum Command {
         #[arg(long)]
         latency: bool,
     },
+    /// Create or show the local SHA-256 public key fingerprint for pairing
+    Identity,
     /// Show or hide a running client window
     Toggle,
     /// Check that this machine has what serve and connect need
@@ -188,6 +191,7 @@ fn run(command: Command) -> anyhow::Result<()> {
             }
             networks.extend(allow);
             let opts = server::ServeOptions {
+                tls: crypto::server_context(&cfg)?,
                 listen: listen
                     .or(cfg.get_parsed("server", "listen")?)
                     .unwrap_or(IpAddr::from([0, 0, 0, 0])),
@@ -233,6 +237,7 @@ fn run(command: Command) -> anyhow::Result<()> {
                     .map_err(|e| anyhow::anyhow!(e))?,
             };
             let opts = client::ConnectOptions {
+                tls: crypto::client_context(&cfg, &host)?,
                 host,
                 port: port
                     .or(cfg.get_parsed("client", "port")?)
@@ -247,7 +252,7 @@ fn run(command: Command) -> anyhow::Result<()> {
                     && cfg.get_parsed("client", "grab_shortcuts")?.unwrap_or(true),
                 stats: stats || cfg.get_parsed("client", "stats")?.unwrap_or(false),
             };
-            client::run(opts, ip, config::client_id())
+            client::run(opts, ip, config::client_id()?)
         }
         Command::Probe {
             host,
@@ -264,6 +269,7 @@ fn run(command: Command) -> anyhow::Result<()> {
             let ip = net::resolve_host(&host)?;
             println!("probing {host} ({ip})");
             let opts = probe::ProbeOptions {
+                tls: crypto::client_context(&cfg, &host)?,
                 port: port
                     .or(cfg.get_parsed("client", "port")?)
                     .unwrap_or(proto::DEFAULT_PORT),
@@ -276,7 +282,11 @@ fn run(command: Command) -> anyhow::Result<()> {
                 latency,
             };
             // A separate id so probing never takes over the window's monitor.
-            probe::run(opts, ip, format!("{}-probe", config::client_id()))
+            probe::run(opts, ip, format!("{}-probe", config::client_id()?))
+        }
+        Command::Identity => {
+            println!("{}", crypto::identity()?);
+            Ok(())
         }
         Command::Toggle => client::toggle_running(),
         Command::Doctor { codec } => {

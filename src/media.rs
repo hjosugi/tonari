@@ -91,7 +91,7 @@ pub fn sender_description(node_id: u32, s: &SenderSettings) -> String {
            key-int-max=1024 target-usage={tu} \
          ! {parse} config-interval=-1 \
          ! {pay} name=pay pt={pt} mtu={mtu} config-interval=-1{pay_extra} \
-         ! multiudpsink name=sink sync=false async=false qos-dscp=46",
+         ! fakesink name=sink signal-handoffs=true sync=false async=false enable-last-sample=false",
         keepalive = s.keepalive_ms,
         enc = c.encoder,
         bitrate = s.bitrate_kbps,

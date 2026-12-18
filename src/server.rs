@@ -10,10 +10,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -21,6 +21,7 @@ use gstreamer::prelude::*;
 use gstreamer_video as gst_video;
 use gtk4::{gio, glib};
 
+use crate::crypto::{Control, Opener, Sealer};
 use crate::media::{self, Codec, SenderSettings};
 use crate::mutter::VirtualMonitor;
 use crate::net::{self, Outbox};
@@ -29,8 +30,8 @@ use crate::proto::{self, LineReader, Msg, Network};
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
 const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(150);
 
-#[derive(Debug, Clone)]
 pub struct ServeOptions {
+    pub tls: openssl::ssl::SslContext,
     pub listen: IpAddr,
     pub port: u16,
     pub allow: Vec<Network>,
@@ -46,7 +47,8 @@ struct Conn {
     peer: IpAddr,
     nonce: String,
     reader: LineReader,
-    out: Outbox,
+    tls: Control,
+    punch_key: Option<Opener>,
     last_seen: Instant,
     client_id: Option<String>,
     mode: Option<(u32, u32, f64)>,
@@ -56,9 +58,16 @@ struct Conn {
 }
 
 impl Conn {
-    fn send(&self, msg: &Msg) {
-        self.out.send(&proto::encode(msg));
+    fn send(&mut self, msg: &Msg) {
+        self.tls.send(&proto::encode(msg));
     }
+}
+
+// Change destination and key together, including on grace-period reuse.
+struct Route {
+    addr: Option<SocketAddr>,
+    video: Sealer,
+    failed: bool,
 }
 
 struct Display {
@@ -72,9 +81,9 @@ struct Display {
     /// Frames are dropped at the source while this is set.
     hold: Arc<AtomicBool>,
     enc: Option<gst::Element>,
-    sink: Option<gst::Element>,
+    route: Arc<Mutex<Option<Route>>>,
     ready: bool,
-    target: Option<SocketAddr>,
+
     paused: bool,
     open: bool,
     last_keyframe: Option<Instant>,
@@ -84,12 +93,8 @@ struct Display {
 
 impl Display {
     fn set_target(&mut self, addr: Option<SocketAddr>) {
-        self.target = addr;
-        if let Some(sink) = &self.sink {
-            sink.emit_by_name::<()>("clear", &[]);
-            if let Some(addr) = addr {
-                sink.emit_by_name::<()>("add", &[&addr.ip().to_string(), &i32::from(addr.port())]);
-            }
+        if let Some(route) = self.route.lock().unwrap().as_mut() {
+            route.addr = addr;
         }
         self.apply();
     }
@@ -103,7 +108,13 @@ impl Display {
         if !self.ready {
             return;
         }
-        let want_open = self.target.is_some() && !self.paused;
+        let want_open = !self.paused
+            && self
+                .route
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|r| r.addr.is_some());
         if want_open == self.open {
             return;
         }
@@ -141,7 +152,7 @@ impl Display {
             let _ = p.set_state(gst::State::Null);
         }
         self.enc = None;
-        self.sink = None;
+        *self.route.lock().unwrap() = None;
         if let Some(g) = self.grace.take() {
             g.remove();
         }
@@ -232,7 +243,7 @@ impl Server {
     // Connections
 
     fn accept(&mut self) {
-        loop {
+        for _ in 0..32 {
             let (stream, addr) = match self.tcp.accept() {
                 Ok(x) => x,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
@@ -246,7 +257,7 @@ impl Server {
                 log::warn!("refused {peer}: not in an allowed network (see --allow)");
                 continue;
             }
-            if self.conns.len() >= self.opts.max_clients * 2 {
+            if self.conns.len() >= self.opts.max_clients.saturating_mul(2) {
                 log::warn!("refused {peer}: too many connections");
                 continue;
             }
@@ -255,6 +266,10 @@ impl Server {
             }
             net::tune(&stream, addr.is_ipv6(), true);
             let Ok(write_half) = stream.try_clone() else {
+                continue;
+            };
+            let Ok(tls) = Control::new(&self.opts.tls, true, Outbox::new(write_half)) else {
+                log::warn!("TLS initialization failed");
                 continue;
             };
             let id = self.next();
@@ -267,12 +282,17 @@ impl Server {
                     None => glib::ControlFlow::Break,
                 },
             );
+            let Ok(nonce) = net::random_hex(16) else {
+                watch.remove();
+                continue;
+            };
             let conn = Conn {
                 stream,
                 peer,
-                nonce: net::random_hex(16),
+                nonce,
                 reader: LineReader::default(),
-                out: Outbox::new(write_half),
+                tls,
+                punch_key: None,
                 last_seen: Instant::now(),
                 client_id: None,
                 mode: None,
@@ -280,12 +300,6 @@ impl Server {
                 sent_ready: false,
                 watch: Some(watch),
             };
-            log::info!("client {peer} connected (#{id})");
-            conn.send(&Msg::Welcome {
-                v: proto::PROTOCOL_VERSION,
-                nonce: conn.nonce.clone(),
-                udp: self.opts.port,
-            });
             self.conns.insert(id, conn);
         }
     }
@@ -316,8 +330,25 @@ impl Server {
                 return glib::ControlFlow::Break;
             }
         };
-        conn.last_seen = Instant::now();
-        let msgs = match conn.reader.feed(&buf[..n]) {
+        let pending = !conn.tls.established();
+        let data = match conn.tls.receive(&buf[..n]) {
+            Ok(d) => d,
+            Err(e) => {
+                self.close_conn(id, &format!("TLS: {e}"), false);
+                return glib::ControlFlow::Break;
+            }
+        };
+        if pending && conn.tls.established() {
+            conn.send(&Msg::Welcome {
+                v: proto::PROTOCOL_VERSION,
+                nonce: conn.nonce.clone(),
+                udp: self.opts.port,
+            });
+        }
+        if conn.client_id.is_some() && !data.is_empty() {
+            conn.last_seen = Instant::now();
+        }
+        let msgs = match conn.reader.feed(&data) {
             Ok(m) => proto::coalesce_motion(m),
             Err(e) => {
                 conn.send(&Msg::Error { msg: e.to_string() });
@@ -347,7 +378,7 @@ impl Server {
                 w.remove();
             }
         }
-        conn.out.close();
+        conn.tls.close();
         let _ = conn.stream.shutdown(Shutdown::Both);
         let Some(cid) = conn.client_id else { return };
         let grace = self.opts.grace_secs;
@@ -358,7 +389,8 @@ impl Server {
             return;
         }
         d.conn = None;
-        d.set_target(None);
+        *d.route.lock().unwrap() = None;
+        d.apply();
         if bye || grace == 0 {
             self.teardown(
                 &cid,
@@ -405,7 +437,7 @@ impl Server {
 
     fn on_udp(&mut self) {
         let mut buf = [0u8; 2048];
-        loop {
+        for _ in 0..64 {
             let (n, addr) = match self.udp.recv_from(&mut buf) {
                 Ok(x) => x,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
@@ -414,7 +446,7 @@ impl Server {
                     return;
                 }
             };
-            let Some(nonce) = proto::parse_punch(&buf[..n]) else {
+            let Some((nonce, proof)) = proto::parse_punch(&buf[..n]) else {
                 continue;
             };
             let Some((&id, conn)) = self.conns.iter_mut().find(|(_, c)| c.nonce == nonce) else {
@@ -426,6 +458,15 @@ impl Server {
                     addr.ip(),
                     conn.peer
                 );
+                continue;
+            }
+            if conn
+                .punch_key
+                .as_mut()
+                .and_then(|k| k.open(proof))
+                .as_deref()
+                != Some(b"punch")
+            {
                 continue;
             }
             conn.last_seen = Instant::now();
@@ -452,6 +493,15 @@ impl Server {
             .filter(|(_, c)| now - c.last_seen > LIVENESS_TIMEOUT)
             .map(|(&id, _)| id)
             .collect();
+        let failed: Vec<_> = self
+            .displays
+            .values()
+            .filter(|d| d.route.lock().unwrap().as_ref().is_some_and(|r| r.failed))
+            .filter_map(|d| d.conn)
+            .collect();
+        for id in failed {
+            self.close_conn(id, "video encryption failed or key exhausted", false);
+        }
         for id in dead {
             self.close_conn(id, "no traffic", false);
         }
@@ -459,7 +509,7 @@ impl Server {
 
     // Displays
 
-    fn ensure_display(&mut self, id: u64) {
+    fn ensure_display(&mut self, id: u64, video: Sealer) {
         let Some(conn) = self.conns.get(&id) else {
             return;
         };
@@ -476,7 +526,11 @@ impl Server {
         for other in stale {
             self.close_conn(other, "replaced by a new connection", false);
         }
-        let udp_addr = self.conns.get(&id).and_then(|c| c.udp_addr);
+        let route = Some(Route {
+            addr: None,
+            video,
+            failed: false,
+        });
         if let Some(d) = self.displays.get_mut(&cid) {
             if (d.width, d.height) == (w, h) && (d.refresh - hz).abs() < 0.5 {
                 log::info!("reusing the virtual monitor {w}x{h} of {cid}");
@@ -485,7 +539,8 @@ impl Server {
                 }
                 d.conn = Some(id);
                 d.paused = false;
-                d.set_target(udp_addr);
+                *d.route.lock().unwrap() = route;
+                d.apply();
                 self.maybe_ready(id);
                 return;
             }
@@ -547,9 +602,9 @@ impl Server {
                         bus_watch: None,
                         hold: Arc::new(AtomicBool::new(true)),
                         enc: None,
-                        sink: None,
+                        route: Arc::new(Mutex::new(route)),
                         ready: false,
-                        target: udp_addr,
+
                         paused: false,
                         open: false,
                         last_keyframe: None,
@@ -566,7 +621,7 @@ impl Server {
     }
 
     fn fail_conn(&mut self, id: u64, reason: &str) {
-        if let Some(conn) = self.conns.get(&id) {
+        if let Some(conn) = self.conns.get_mut(&id) {
             conn.send(&Msg::Error {
                 msg: reason.to_string(),
             });
@@ -597,8 +652,27 @@ impl Server {
             let sink = pipeline
                 .by_name("sink")
                 .ok_or_else(|| anyhow::anyhow!("no sink"))?;
-            let fd: OwnedFd = self.udp.try_clone()?.into();
-            sink.set_property("socket", gio::Socket::from_fd(fd)?);
+            // Only sealed packets have a socket. A missing handoff or
+            // encryption error can never put plaintext RTP on the network.
+            let socket = self.udp.try_clone()?;
+            let route = d.route.clone();
+            sink.connect("handoff", false, move |args| {
+                let buf = args[1].get::<gst::Buffer>().ok()?;
+                let data = buf.map_readable().ok()?;
+                let mut guard = route.lock().ok()?;
+                let r = guard.as_mut()?;
+                let addr = r.addr?;
+                match r.video.seal(&data) {
+                    Ok(packet) => {
+                        let _ = socket.send_to(&packet, addr);
+                    }
+                    Err(_) => {
+                        r.failed = true;
+                        r.addr = None;
+                    }
+                }
+                None
+            });
             let w = self.weak.clone();
             let key = cid.to_string();
             let bus_watch = pipeline.bus().unwrap().add_watch_local(move |_, msg| {
@@ -620,7 +694,7 @@ impl Server {
                     }
                 });
             d.enc = pipeline.by_name("enc");
-            d.sink = Some(sink);
+
             d.bus_watch = Some(bus_watch);
             pipeline.set_state(gst::State::Playing)?;
             d.pipeline = Some(pipeline);
@@ -632,8 +706,7 @@ impl Server {
             return;
         }
         d.ready = true;
-        let target = d.target;
-        d.set_target(target);
+        d.apply();
         if let Some(id) = d.conn {
             self.maybe_ready(id);
         }
@@ -718,7 +791,6 @@ impl Server {
     }
 
     fn handle(&mut self, id: u64, msg: Msg) {
-        log::trace!("#{id} <- {msg:?}");
         match msg {
             Msg::Hello {
                 v,
@@ -735,11 +807,24 @@ impl Server {
                 }
                 match proto::validate_hello(v, w, h, hz) {
                     Ok(mode) => {
-                        let cid = if client_id.is_empty() || client_id.len() > 64 {
-                            conn.peer.to_string()
-                        } else {
-                            client_id
+                        if client_id.is_empty()
+                            || client_id.len() > 64
+                            || !client_id
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                        {
+                            self.fail_conn(id, "invalid client id");
+                            return;
+                        }
+                        let (Ok(pin), Ok((video, punch))) =
+                            (conn.tls.peer(), conn.tls.keys(&client_id))
+                        else {
+                            self.fail_conn(id, "TLS key export failed");
+                            return;
                         };
+                        // A different trusted device cannot claim this display by copying the id.
+                        let cid = format!("{pin}/{client_id}");
+                        conn.punch_key = Some(punch);
                         log::info!(
                             "client {} ({cid}) wants {}x{}@{:.2}",
                             conn.peer,
@@ -749,13 +834,13 @@ impl Server {
                         );
                         conn.client_id = Some(cid);
                         conn.mode = Some(mode);
-                        self.ensure_display(id);
+                        self.ensure_display(id, video);
                     }
                     Err(e) => self.fail_conn(id, &e.to_string()),
                 }
             }
             Msg::Ping { id: ping } => {
-                if let Some(conn) = self.conns.get(&id) {
+                if let Some(conn) = self.conns.get_mut(&id) {
                     conn.send(&Msg::Pong { id: ping });
                 }
             }
@@ -784,16 +869,34 @@ impl Server {
             }
             input => {
                 let Some(d) = self.display_of(id) else { return };
-                let Some(vm) = d.vm.as_ref().filter(|_| d.ready) else {
+                let Some(vm) = d.vm.as_ref().filter(|_| d.open) else {
                     return;
                 };
                 match input {
-                    Msg::Motion { x, y } => vm.motion(x, y),
-                    Msg::Button { b, p } => vm.button(b, p),
-                    Msg::Key { k, p } => vm.key(k, p),
-                    Msg::Scroll { dx, dy, f } => vm.axis(dx, dy, f),
-                    Msg::ScrollDiscrete { a, n } => vm.axis_discrete(a, n),
-                    other => log::debug!("ignoring {other:?}"),
+                    Msg::Motion { x, y }
+                        if (0.0..f64::from(d.width)).contains(&x)
+                            && (0.0..f64::from(d.height)).contains(&y) =>
+                    {
+                        vm.motion(x, y)
+                    }
+                    Msg::Button {
+                        b: b @ 0x110..=0x114,
+                        p,
+                    } => vm.button(b, p),
+                    Msg::Key {
+                        k: k @ 1..=0x2ff,
+                        p,
+                    } => vm.key(k, p),
+                    Msg::Scroll {
+                        dx,
+                        dy,
+                        f: f @ (2 | 4 | 5),
+                    } if dx.abs() <= 8192.0 && dy.abs() <= 8192.0 => vm.axis(dx, dy, f),
+                    Msg::ScrollDiscrete {
+                        a: a @ 0..=1,
+                        n: n @ (-1 | 1),
+                    } => vm.axis_discrete(a, n),
+                    _ => (),
                 }
             }
         }

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use gtk4::glib;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
+use crate::crypto::{Control, Opener, Sealer};
 use crate::net::{self, Outbox};
 use crate::proto::{self, LineReader, Msg};
 
@@ -26,6 +27,7 @@ pub enum LinkEvent {
         width: u32,
         height: u32,
         udp: UdpSocket,
+        video: Opener,
     },
     /// The server reported a problem.
     ServerError(String),
@@ -45,7 +47,9 @@ struct Inner {
     hello: Hello,
     tcp: TcpStream,
     udp: UdpSocket,
-    out: Outbox,
+    tls: Control,
+    punch_key: Option<Sealer>,
+    video: Option<Opener>,
     reader: LineReader,
     nonce: Option<String>,
     udp_port: u16,
@@ -70,6 +74,7 @@ pub struct Link {
 
 impl Link {
     pub fn connect(
+        ctx: &openssl::ssl::SslContext,
         host: IpAddr,
         port: u16,
         hello: Hello,
@@ -103,7 +108,9 @@ impl Link {
                 hello,
                 tcp,
                 udp,
-                out,
+                tls: Control::new(ctx, false, out)?,
+                punch_key: None,
+                video: None,
                 reader: LineReader::default(),
                 nonce: None,
                 udp_port: port,
@@ -166,6 +173,11 @@ impl Link {
             self.close(&format!("connect: {e}"));
             return;
         }
+        let started = self.inner.borrow_mut().tls.receive(&[]);
+        if let Err(e) = started {
+            self.close(&format!("TLS: {e}"));
+            return;
+        }
         let fd = self.inner.borrow().tcp.as_raw_fd();
         let l = self.clone();
         let read = glib_unix::unix_fd_add_local_full(
@@ -199,7 +211,15 @@ impl Link {
                 return glib::ControlFlow::Continue;
             }
         };
-        let msgs = self.inner.borrow_mut().reader.feed(&buf[..n]);
+        let data = self.inner.borrow_mut().tls.receive(&buf[..n]);
+        let data = match data {
+            Ok(d) => d,
+            Err(e) => {
+                self.close(&format!("TLS: {e}"));
+                return glib::ControlFlow::Continue;
+            }
+        };
+        let msgs = self.inner.borrow_mut().reader.feed(&data);
         let msgs = match msgs {
             Ok(m) => m,
             Err(e) => {
@@ -228,8 +248,22 @@ impl Link {
                     ));
                     return;
                 }
+                if self.inner.borrow().nonce.is_some() || nonce.len() != 32 {
+                    self.close("invalid welcome");
+                    return;
+                }
+                let keys = {
+                    let i = self.inner.borrow();
+                    i.tls.keys(&i.hello.client_id)
+                };
+                let Ok((punch_key, video)) = keys else {
+                    self.close("TLS key export failed");
+                    return;
+                };
                 let hello = {
                     let mut i = self.inner.borrow_mut();
+                    i.punch_key = Some(punch_key);
+                    i.video = Some(video);
                     i.nonce = Some(nonce);
                     i.udp_port = udp;
                     Msg::Hello {
@@ -248,6 +282,11 @@ impl Link {
                 self.set_punch_interval(PUNCH_FAST);
             }
             Msg::Ready { codec, w, h } => {
+                let video = self.inner.borrow_mut().video.take();
+                let Some(video) = video else {
+                    self.close("unexpected ready");
+                    return;
+                };
                 let udp = {
                     let mut i = self.inner.borrow_mut();
                     i.ready = true;
@@ -260,6 +299,7 @@ impl Link {
                         width: w,
                         height: h,
                         udp,
+                        video,
                     }),
                     Err(e) => {
                         self.close(&format!("udp: {e}"));
@@ -277,10 +317,11 @@ impl Link {
                 }
             }
             Msg::Error { msg } => {
+                let msg: String = msg.chars().filter(|c| !c.is_control()).take(512).collect();
                 log::warn!("server: {msg}");
                 events.push(LinkEvent::ServerError(msg));
             }
-            other => log::debug!("ignoring {other:?}"),
+            _ => log::debug!("ignoring unexpected server message"),
         }
         self.emit(events);
     }
@@ -297,10 +338,18 @@ impl Link {
     }
 
     fn punch_now(&self) {
-        let i = self.inner.borrow();
+        let mut i = self.inner.borrow_mut();
+        let Some(key) = i.punch_key.as_mut() else {
+            return;
+        };
+        let Ok(proof) = key.seal(b"punch") else {
+            drop(i);
+            self.close("cannot authenticate UDP punch");
+            return;
+        };
         if let Some(nonce) = &i.nonce {
             let to = SocketAddr::new(i.server.ip(), i.udp_port);
-            if let Err(e) = i.udp.send_to(&proto::punch_payload(nonce), to) {
+            if let Err(e) = i.udp.send_to(&proto::punch_payload(nonce, &proof), to) {
                 log::debug!("punch: {e}");
             }
         }
@@ -338,9 +387,9 @@ impl Link {
     }
 
     pub fn send(&self, msg: &Msg) {
-        let i = self.inner.borrow();
+        let mut i = self.inner.borrow_mut();
         if !i.closed {
-            i.out.send(&proto::encode(msg));
+            i.tls.send(&proto::encode(msg));
         }
     }
 
@@ -369,8 +418,7 @@ impl Link {
                 return;
             }
             if bye {
-                use std::io::Write;
-                let _ = (&i.tcp).write(&proto::encode(&Msg::Bye));
+                i.tls.send(&proto::encode(&Msg::Bye));
             }
             i.closed = true;
             for s in i.sources.drain(..) {
@@ -385,7 +433,7 @@ impl Link {
             if let Some(p) = i.punch.take() {
                 p.remove();
             }
-            i.out.close();
+            i.tls.close();
             let _ = i.tcp.shutdown(std::net::Shutdown::Both);
         }
         log::info!("link closed: {reason}");

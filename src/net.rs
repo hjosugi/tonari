@@ -77,22 +77,10 @@ pub fn tune<S: std::os::fd::AsFd>(sock: &S, ipv6: bool, tcp: bool) {
     }
 }
 
-pub fn random_hex(bytes: usize) -> String {
+pub fn random_hex(bytes: usize) -> anyhow::Result<String> {
     let mut buf = vec![0u8; bytes];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_err()
-    {
-        // Not secret material; only has to differ between sessions.
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let seed = t.as_nanos() ^ u128::from(std::process::id());
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = (seed >> ((i % 16) * 8)) as u8;
-        }
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    openssl::rand::rand_bytes(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 struct OutInner {
@@ -189,6 +177,10 @@ impl Outbox {
         let _ = i.stream.shutdown(Shutdown::Both);
     }
 
+    pub fn abort(&self) {
+        Self::fail(&mut self.inner.borrow_mut());
+    }
+
     pub fn close(&self) {
         let mut i = self.inner.borrow_mut();
         if let Some(w) = i.watch.take() {
@@ -205,10 +197,10 @@ mod tests {
 
     #[test]
     fn hex() {
-        let a = random_hex(16);
+        let a = random_hex(16).unwrap();
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(a, random_hex(16));
+        assert_ne!(a, random_hex(16).unwrap());
     }
 
     #[test]

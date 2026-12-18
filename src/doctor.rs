@@ -55,7 +55,7 @@ pub fn run(codec: Codec) -> anyhow::Result<bool> {
         element(c.encoder, HINT_VA),
         element(c.parser, HINT_BAD),
         element(c.payloader, HINT_GOOD),
-        element("multiudpsink", HINT_GOOD),
+        element("fakesink", HINT_GOOD),
     ];
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok();
     let sc = bus.as_ref().and_then(|b| {
@@ -200,6 +200,7 @@ pub fn desktop_entry(exe: &str) -> String {
 }
 
 pub fn setup(role: &str) -> anyhow::Result<()> {
+    println!("tonari identity (SHA-256): {}", crate::crypto::identity()?);
     let exe = std::env::current_exe()?;
     let exe = exe.to_string_lossy();
     match role {
@@ -211,7 +212,8 @@ pub fn setup(role: &str) -> anyhow::Result<()> {
             println!("wrote {}", path.display());
             for args in [
                 &["--user", "daemon-reload"][..],
-                &["--user", "enable", "--now", "tonari.service"][..],
+                &["--user", "enable", "tonari.service"][..],
+                &["--user", "restart", "tonari.service"][..],
             ] {
                 let status = std::process::Command::new("systemctl")
                     .args(args)

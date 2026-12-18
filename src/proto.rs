@@ -1,7 +1,7 @@
 //! Wire protocol shared by the server and the clients.
 //!
-//! The control channel is one TCP connection carrying newline-delimited JSON
-//! objects tagged by `"t"`. Video travels separately as RTP over UDP. Before
+//! The control channel is a TLS 1.3 connection carrying newline-delimited JSON
+//! objects tagged by `"t"`. Video travels separately as encrypted RTP over UDP. Before
 //! the server sends video, the client proves it owns its UDP port by sending
 //! "punch" datagrams carrying the nonce from the server's welcome. The punches
 //! also keep the client's firewall conntrack entry open while the screen is
@@ -11,13 +11,12 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const DEFAULT_PORT: u16 = 7290;
-pub const PUNCH_MAGIC: &[u8] = b"TONARI1 ";
+pub const PUNCH_MAGIC: &[u8] = b"TONARI2 ";
 pub const MAX_LINE: usize = 64 * 1024;
 
-/// Tailscale. Tailscale authenticates and encrypts the peer, so these are safe
-/// to accept without a password. Loopback is deliberately not here: on a
+/// Additional network filter, independent of mutual TLS. Loopback is deliberately not here: on a
 /// shared machine another user could connect to 127.0.0.1 and type into this
 /// session. Add it with `--allow 127.0.0.1` for local testing.
 pub const DEFAULT_ALLOWED: &[&str] = &["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
@@ -104,6 +103,9 @@ impl LineReader {
         let mut out = Vec::new();
         let mut start = 0;
         while let Some(pos) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            if pos > MAX_LINE {
+                return Err(ProtocolError("line too long".into()));
+            }
             let line = &self.buf[start..start + pos];
             start += pos + 1;
             if line.iter().all(u8::is_ascii_whitespace) {
@@ -111,13 +113,13 @@ impl LineReader {
             }
             match serde_json::from_slice::<Msg>(line) {
                 Ok(msg) => out.push(msg),
-                Err(e) => {
+                Err(_) => {
                     let value: serde_json::Value = serde_json::from_slice(line)
-                        .map_err(|_| ProtocolError(format!("bad json: {e}")))?;
+                        .map_err(|_| ProtocolError("bad json".into()))?;
                     if value.get("t").and_then(|t| t.as_str()).is_none() {
                         return Err(ProtocolError("message without type".into()));
                     }
-                    log::debug!("skipping message: {e}");
+                    log::debug!("skipping unrecognized message");
                 }
             }
         }
@@ -212,15 +214,16 @@ pub fn is_allowed(ip: IpAddr, networks: &[Network]) -> bool {
     networks.iter().any(|n| n.contains(ip))
 }
 
-pub fn punch_payload(nonce: &str) -> Vec<u8> {
+pub fn punch_payload(nonce: &str, proof: &[u8]) -> Vec<u8> {
     let mut out = PUNCH_MAGIC.to_vec();
     out.extend_from_slice(nonce.as_bytes());
+    out.extend_from_slice(proof);
     out
 }
 
-pub fn parse_punch(data: &[u8]) -> Option<&str> {
-    data.strip_prefix(PUNCH_MAGIC)
-        .and_then(|n| std::str::from_utf8(n).ok())
+pub fn parse_punch(data: &[u8]) -> Option<(&str, &[u8])> {
+    let (nonce, proof) = data.strip_prefix(PUNCH_MAGIC)?.split_at_checked(32)?;
+    Some((std::str::from_utf8(nonce).ok()?, proof))
 }
 
 pub fn parse_size(text: &str) -> Result<(u32, u32), String> {
@@ -317,6 +320,15 @@ mod tests {
     }
 
     #[test]
+    fn complete_and_fragmented_overlong_lines_fail_without_echoing_contents() {
+        let mut r = LineReader::default();
+        r.feed(&vec![b'a'; MAX_LINE]).unwrap();
+        assert_eq!(r.feed(b"x\n").unwrap_err().0, "line too long");
+        let mut r = LineReader::default();
+        assert_eq!(r.feed(b"private input\n").unwrap_err().0, "bad json");
+    }
+
+    #[test]
     fn hello_without_id_is_accepted() {
         let mut r = LineReader::default();
         let got = r
@@ -364,8 +376,9 @@ mod tests {
 
     #[test]
     fn punch() {
-        let p = punch_payload("abc123");
-        assert_eq!(parse_punch(&p), Some("abc123"));
+        let nonce = "a".repeat(32);
+        let p = punch_payload(&nonce, b"test");
+        assert_eq!(parse_punch(&p), Some((nonce.as_str(), b"test".as_slice())));
         assert_eq!(parse_punch(b"hello"), None);
     }
 
@@ -376,10 +389,10 @@ mod tests {
         assert!(parse_size("10x10").is_err());
         assert!(parse_size("wide").is_err());
         assert_eq!(
-            validate_hello(1, 1921, 1081, 60.0).unwrap(),
+            validate_hello(PROTOCOL_VERSION, 1921, 1081, 60.0).unwrap(),
             (1920, 1080, 60.0)
         );
-        assert!(validate_hello(2, 1920, 1080, 60.0).is_err());
-        assert!(validate_hello(1, 1920, 1080, 0.0).is_err());
+        assert!(validate_hello(1, 1920, 1080, 60.0).is_err());
+        assert!(validate_hello(PROTOCOL_VERSION, 1920, 1080, 0.0).is_err());
     }
 }

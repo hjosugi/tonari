@@ -19,8 +19,9 @@ use crate::media;
 use crate::proto::Msg;
 use crate::receiver::{Receiver, ReceiverEvent};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProbeOptions {
+    pub tls: openssl::ssl::SslContext,
     pub port: u16,
     pub size: (u32, u32),
     pub refresh: f64,
@@ -69,12 +70,13 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
     let st = state.clone();
     let ml = main_loop.clone();
     let o = opts.clone();
-    let link = Link::connect(host_ip, opts.port, hello, move |ev| match ev {
+    let link = Link::connect(&opts.tls, host_ip, opts.port, hello, move |ev| match ev {
         LinkEvent::Ready {
             codec,
             width,
             height,
             udp,
+            video,
         } => {
             let mut s = st.borrow_mut();
             s.ready_at = Some(s.started.elapsed());
@@ -96,7 +98,7 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
                 "fakesink name=sink sync=false"
             };
             let st2 = Rc::downgrade(&st);
-            let receiver = Receiver::new(codec, &udp, sink, move |ev| {
+            let receiver = Receiver::new(codec, &udp, video, sink, move |ev| {
                 let Some(s) = st2.upgrade() else { return };
                 match ev {
                     ReceiverEvent::KeyframeNeeded => {

@@ -22,8 +22,9 @@ use crate::media;
 use crate::proto::Msg;
 use crate::receiver::{Receiver, ReceiverEvent};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectOptions {
+    pub tls: openssl::ssl::SslContext,
     pub host: String,
     pub port: u16,
     pub monitor: u32,
@@ -335,7 +336,7 @@ impl Client {
             refresh: hz,
             client_id: c.client_id.clone(),
         };
-        let result = Link::connect(c.host_ip, c.opts.port, hello, move |ev| {
+        let result = Link::connect(&c.opts.tls, c.host_ip, c.opts.port, hello, move |ev| {
             if let Some(c) = weak.upgrade() {
                 Client::on_link(&c, ev);
             }
@@ -376,6 +377,7 @@ impl Client {
                 width,
                 height,
                 udp,
+                video,
             } => {
                 let mut c = this.borrow_mut();
                 let Some(codec) = media::codec(&codec) else {
@@ -388,6 +390,7 @@ impl Client {
                 let receiver = Receiver::new(
                     codec,
                     &udp,
+                    video,
                     "gtk4paintablesink name=sink sync=false",
                     move |ev| {
                         let Some(c) = weak.upgrade() else { return };

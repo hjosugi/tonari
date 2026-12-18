@@ -14,9 +14,9 @@ other screen.
  ┌──────────────────────────────┐               ┌──────────────────────────────┐
  │ mutter: virtual monitor      │  H.264 / RTP  │ fullscreen window, VA-API    │
  │   → PipeWire → VA-API encode │ ────────────► │ decode, DMA-BUF to the       │
- │                              │     UDP       │ compositor                   │
+ │                              │ AES-GCM/UDP   │ compositor                   │
  │ mutter remote desktop API    │ ◄──────────── │ keyboard, clicks, scrolling, │
- │   ← keys, buttons, pointer   │  TCP (JSON)   │ pointer position             │
+ │   ← keys, buttons, pointer   │ TLS 1.3/JSON  │ pointer position             │
  └──────────────────────────────┘               └──────────────────────────────┘
 ```
 
@@ -79,14 +79,14 @@ Prebuilt binary, dependencies through pacman, apt or dnf:
 ```sh
 # on the GNOME machine (server: gains a monitor)
 curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- server
-# on the PC that lends its screen (client, e.g. E14)
+# on the PC that lends its screen (client)
 curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- client
 ```
 
 Installs to `~/.local/bin/tonari`. `server` installs a systemd user service;
 `client` adds a desktop entry.
 
-From source (Rust 1.92+, GTK 4 and GStreamer development files):
+From source (Rust 1.92+, OpenSSL 3+, GTK 4 and GStreamer development files):
 
 ```sh
 cargo install --git https://github.com/hjosugi/tonari
@@ -120,6 +120,32 @@ rm -f ~/.local/bin/tonari
 rm -rf ~/.config/tonari ~/.local/state/tonari
 ```
 
+### Pairing and upgrading from 0.1
+
+Update both ends and relaunch the client. Older versions cannot connect.
+Run `tonari identity` on each machine. Verify the SHA-256 public key fingerprints
+in person or over an authenticated channel. Keep each private
+`~/.config/tonari/identity.pem` on its own machine.
+
+Add these entries to the respective `~/.config/tonari/config` files, replacing
+each placeholder with the other machine's 64 hex digits.
+
+```ini
+# Server. Separate multiple client fingerprints with commas.
+[server]
+clients = <client fingerprint>
+```
+
+```ini
+# Client. Use the exact name you pass to connect or probe.
+[peers]
+e14 = <server fingerprint>
+```
+
+Run `systemctl --user restart tonari.service` on the server, then
+`tonari probe e14` on the client. Remove a client's fingerprint and restart
+the service to revoke access.
+
 ## Use
 
 ```sh
@@ -134,7 +160,7 @@ Set a default host to start it from the app grid or a shortcut:
 host = my-desktop
 ```
 
-Example: the neighboring machine E14 (ThinkPad X13) as the default, per the
+Example: the neighboring machine E14 as the default, per the
 knowledge note in hjosugi/dotfiles (2026-12-14-tonari-virtual-monitor.md):
 
 ```ini
@@ -187,21 +213,16 @@ under `[client]` or `[server]`:
 
 ## Security
 
-The server accepts Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48)
-and nothing else unless you add networks with `--allow` / `[server] allow`.
-Tailscale authenticates and encrypts both ends. Traffic from an allowed LAN
-network is **not encrypted**: anyone who can read it sees the screen and the
-keystrokes. Allow a LAN only on a network you trust. Loopback is not allowed
-by default because on a shared machine another user could connect to it.
+Each paired client can control the entire GNOME session. The default network
+filter allows Tailscale address ranges. On a LAN, limit `--allow` or
+`[server] allow` and firewall access to TCP and UDP 7290 to the intended peer.
 
-If the server runs firewalld, open the port where the client arrives from,
-for example `sudo firewall-cmd --zone=trusted --add-interface=tailscale0 --permanent`
-or `--add-port=7290/tcp --add-port=7290/udp`.
-
-**Only the Tailscale path is secure.** Traffic from an allowed LAN is not
-encrypted. Application-layer encryption (#11), audit logging (#12) and FIPS
-140-2/3 compliance (#13) are open issues. Do not deploy tonari in environments
-with strict requirements (government etc.) until those land.
+On every path, control and input use mutually pinned TLS 1.3. A TLS exporter
+binds separate video and UDP punch keys to the connection and client ID.
+AES-256-GCM authenticates and encrypts entire encoded RTP packets and punches.
+Receivers discard replays. Addresses, traffic volume and timing remain visible.
+Compromised endpoints and privileged local recorders are outside this protection.
+Regulated deployments require separate assessment.
 
 ## Troubleshooting
 

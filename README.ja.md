@@ -9,9 +9,9 @@ tonari は、ある Linux PC の画面・キーボード・マウスを、隣の
  ┌──────────────────────────────┐               ┌──────────────────────────────┐
  │ mutter: 仮想モニター         │  H.264 / RTP  │ 全画面ウィンドウ、VA-API で  │
  │   → PipeWire → VA-API 符号化 │ ────────────► │ 復号、DMA-BUF のまま         │
- │                              │     UDP       │ 合成器へ                     │
+ │                              │ AES-GCM/UDP   │ 合成器へ                     │
  │ mutter の remote desktop API │ ◄──────────── │ キー、クリック、スクロール、 │
- │   ← キー、ボタン、ポインタ   │  TCP (JSON)   │ ポインタ位置                 │
+ │   ← キー、ボタン、ポインタ   │ TLS 1.3/JSON  │ ポインタ位置                 │
  └──────────────────────────────┘               └──────────────────────────────┘
 ```
 
@@ -54,13 +54,13 @@ tonari は **Linux (x86_64) のみ** 対応です。Windows/Mac は未対応 (GN
 # GNOME 機 (モニターが増える側、サーバー)
 curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- server
 
-# 画面を貸す PC (クライアント、E14 など)
+# 画面を貸す PC (クライアント)
 curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- client
 ```
 
 `~/.local/bin/tonari` に入ります。`server` は systemd ユーザーサービスを、`client` はアプリ一覧に項目を足します。
 
-ソースから入れる場合 (Rust 1.92+、GTK 4・GStreamer 開発ファイル必要):
+ソースから入れる場合 (Rust 1.92+、OpenSSL 3 以降・GTK 4・GStreamer 開発ファイル必要):
 
 ```sh
 cargo install --git https://github.com/hjosugi/tonari
@@ -93,6 +93,32 @@ rm -f ~/.local/bin/tonari
 rm -rf ~/.config/tonari ~/.local/state/tonari
 ```
 
+### 初回のペアリングと 0.1 からの移行
+
+両端を更新してクライアントを起動し直します。旧版とは接続できません。
+両端で `tonari identity` を実行し、表示された公開鍵の SHA-256 指紋を
+相手の画面か検証済みの経路で確認します。秘密鍵を含む
+`~/.config/tonari/identity.pem` は端末間でコピーしないでください。
+
+それぞれの `~/.config/tonari/config` に下の設定を加えます。
+山括弧の部分は相手の指紋 64 桁に置き換えます。
+
+```ini
+# サーバー側。複数のクライアントはカンマで区切る
+[server]
+clients = <クライアントの指紋>
+```
+
+```ini
+# クライアント側。接続コマンドで指定する名前ごとに登録
+[peers]
+e14 = <サーバーの指紋>
+```
+
+サーバーで `systemctl --user restart tonari.service` を実行し、
+クライアントで `tonari probe e14` を試します。接続を取り消すには
+該当の指紋を削除してサービスを再起動します。
+
 ## 使い方
 
 ```sh
@@ -107,7 +133,7 @@ tonari connect my-desktop          # ホスト名、IP アドレス、Tailscale 
 host = my-desktop
 ```
 
-例: 隣の機械 E14 (ThinkPad X13) を既定にする (hjosugi/dotfiles の knowledge メモ 2026-12-14-tonari-virtual-monitor.md 参照):
+例: 隣の機械 E14 を既定にする (hjosugi/dotfiles の knowledge メモ 2026-12-14-tonari-virtual-monitor.md 参照):
 
 ```ini
 # ~/.config/tonari/config
@@ -153,11 +179,12 @@ tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元�
 
 ## セキュリティ
 
-サーバーが受け付けるのは Tailscale のアドレス (100.64.0.0/10、fd7a:115c:a1e0::/48) だけです。ほかは `--allow` か `[server] allow` で足したネットワークに限ります。Tailscale は両端を認証し、通信を暗号化します。LAN を許可した場合の通信は**暗号化されません**。読める人には画面もキー入力も見えるので、信頼できるネットワークだけを許可してください。ループバックも既定では許可しません。共有の機械では、ほかのユーザーが接続できてしまうためです。
+登録した端末には GNOME セッション全体を操作する権限があります。接続元は既定で Tailscale のアドレス範囲に限定します。LAN では `--allow` または `[server] allow` で接続元を絞り、ファイアウォールではその相手に限って TCP・UDP 7290 を許可します。
 
-サーバーで firewalld が動いているなら、クライアントが来るインターフェースでポートを開けます。例: `sudo firewall-cmd --zone=trusted --add-interface=tailscale0 --permanent`、または `--add-port=7290/tcp --add-port=7290/udp`。
-
-**安全なのは Tailscale 経由だけです。** LAN を許可した場合の通信は暗号化されません。アプリ層の暗号化 (#11)、監査ログ (#12)、FIPS 140-2/3 準拠 (#13) は今後の課題です。官公庁など厳格な要件のある環境では、現状では導入しないでください。
+どの経路でも制御・入力には公開鍵を相互確認する TLS 1.3 を使います。
+接続ごとに TLS exporter とクライアント ID から方向別の鍵を導出します。
+符号化後の RTP 全体と UDP 疎通確認を AES-256-GCM で認証・暗号化し、重複パケットを破棄します。通信量、タイミング、接続元・宛先は隠れません。
+端末の侵害や管理者による記録には対応しません。官公庁などでの利用には別途審査が必要です。
 
 ## 困ったとき
 

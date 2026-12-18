@@ -122,11 +122,10 @@ impl VirtualMonitor {
             "(o)",
         )?);
 
-        // Match on the object path only: signals carry mutter's unique name,
-        // not the well-known one.
+        // GDBus tracks the unique owner of each well-known Mutter name.
         let mut subs = Vec::new();
         subs.push(bus.subscribe_to_signal(
-            None,
+            Some(SC_BUS),
             Some(SC_STREAM),
             Some("PipeWireStreamAdded"),
             Some(&stream_path),
@@ -140,7 +139,7 @@ impl VirtualMonitor {
             },
         ));
         subs.push(bus.subscribe_to_signal(
-            None,
+            Some(RD_BUS),
             Some(RD_SESSION),
             Some("Closed"),
             Some(&rd_path),
@@ -209,8 +208,8 @@ impl VirtualMonitor {
             -1,
             gio::Cancellable::NONE,
             move |res| {
-                if let Err(e) = res {
-                    log::warn!("{method} failed: {e}");
+                if res.is_err() {
+                    log::warn!("{method} failed");
                 }
             },
         );

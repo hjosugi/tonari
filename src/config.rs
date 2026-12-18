@@ -97,25 +97,34 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// Stable id for this client, so a reconnect gets its monitor back.
-pub fn client_id() -> String {
+pub fn state_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home().join(".local/state"));
-    let path = base.join("tonari").join("client-id");
+    base.join("tonari")
+}
+
+/// Stable id for this client, so a reconnect gets its monitor back.
+pub fn client_id() -> anyhow::Result<String> {
+    let path = state_dir().join("client-id");
     if let Ok(id) = std::fs::read_to_string(&path) {
         let id = id.trim();
-        if !id.is_empty() && id.len() <= 64 {
-            return id.to_string();
+        if !id.is_empty()
+            && id.len() <= 58
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Ok(id.to_string());
         }
     }
-    let id = crate::net::random_hex(16);
+    let id = crate::net::random_hex(16)?;
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::write(&path, &id);
-    id
+    Ok(id)
 }
 
 #[cfg(test)]
