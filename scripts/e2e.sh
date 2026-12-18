@@ -36,9 +36,9 @@ export XDG_CONFIG_HOME="$WORK/client" XDG_STATE_HOME="$WORK/state"
 client_pin=$("$TONARI" identity)
 server_pin=$(XDG_CONFIG_HOME="$WORK/server" "$TONARI" identity)
 printf '[peers]\n127.0.0.1 = %s\n' "$server_pin" > "$WORK/client/tonari/config"
-printf '[server]\nclients = %s\n' "$client_pin" > "$WORK/server/tonari/config"
+printf '[server]\naudit = file\nclients = %s\n' "$client_pin" > "$WORK/server/tonari/config"
 
-XDG_CONFIG_HOME="$WORK/server" GST_DEBUG=${TONARI_E2E_GST_DEBUG:-1} "$TONARI" -v serve --listen 127.0.0.1 --allow 127.0.0.1 --port "$PORT" --grace 30 >"$WORK/server.log" 2>&1 &
+XDG_CONFIG_HOME="$WORK/server" GST_DEBUG=${TONARI_E2E_GST_DEBUG:-1} "$TONARI" -vv serve --listen 127.0.0.1 --allow 127.0.0.1 --port "$PORT" --grace 30 >"$WORK/server.log" 2>&1 &
 sleep 0.5
 
 echo "== 1. video: create the monitor and keep it"
@@ -73,5 +73,13 @@ grep -q "scroll" "$WORK/input.log" || { echo "FAIL: no scroll"; fail=1; }
 [ -s "$WORK/frame.png" ] || { echo "FAIL: no frame saved"; fail=1; }
 if ! grep -q "^latency (" "$WORK/latency.txt"; then echo "FAIL: no latency samples"; fail=1; fi
 grep -q "removing the virtual monitor" "$WORK/server.log" || { echo "FAIL: monitor not removed after goodbye"; fail=1; }
+audit="$WORK/state/tonari/audit.jsonl"
+for event in connect disconnect monitor_create monitor_remove; do
+    grep -Fq "\"event\":\"$event\"" "$audit" || { echo "FAIL: missing $event"; fail=1; }
+done
+grep -Eq '"input_count":[1-9]' "$audit" || { echo "FAIL: no input count"; fail=1; }
+if grep -Eq 'Key \{|Motion \{|"k":|"x":' "$WORK/server.log" "$audit"; then
+    echo "FAIL: input contents leaked"; fail=1
+fi
 if [ $fail = 0 ]; then echo "e2e: ok"; else echo "e2e: FAILED (logs in $WORK)"; fi
 exit $fail

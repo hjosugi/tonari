@@ -21,6 +21,7 @@ use gstreamer::prelude::*;
 use gstreamer_video as gst_video;
 use gtk4::{gio, glib};
 
+use crate::audit::{Audit, Event, Session};
 use crate::crypto::{Control, Opener, Sealer};
 use crate::media::{self, Codec, SenderSettings};
 use crate::mutter::VirtualMonitor;
@@ -31,6 +32,7 @@ const LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
 const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(150);
 
 pub struct ServeOptions {
+    pub audit: Audit,
     pub tls: openssl::ssl::SslContext,
     pub listen: IpAddr,
     pub port: u16,
@@ -43,6 +45,8 @@ pub struct ServeOptions {
 }
 
 struct Conn {
+    session: Option<Session>,
+    inputs: u64,
     stream: TcpStream,
     peer: IpAddr,
     nonce: String,
@@ -71,6 +75,7 @@ struct Route {
 }
 
 struct Display {
+    session: Session,
     generation: u64,
     width: u32,
     height: u32,
@@ -287,6 +292,8 @@ impl Server {
                 continue;
             };
             let conn = Conn {
+                session: None,
+                inputs: 0,
                 stream,
                 peer,
                 nonce,
@@ -378,6 +385,11 @@ impl Server {
                 w.remove();
             }
         }
+        if let Some(session) = &conn.session {
+            self.opts
+                .audit
+                .record(session, Event::Disconnect, Some(conn.inputs));
+        }
         conn.tls.close();
         let _ = conn.stream.shutdown(Shutdown::Both);
         let Some(cid) = conn.client_id else { return };
@@ -432,6 +444,9 @@ impl Server {
         if let Some(mut d) = self.displays.remove(cid) {
             log::info!("removing the virtual monitor of {cid}: {reason}");
             d.stop();
+            self.opts
+                .audit
+                .record(&d.session, Event::MonitorRemove, None);
         }
     }
 
@@ -516,6 +531,9 @@ impl Server {
         let (Some(cid), Some((w, h, hz))) = (conn.client_id.clone(), conn.mode) else {
             return;
         };
+        let Some(session) = conn.session.clone() else {
+            return;
+        };
         // An older connection of the same client is a zombie now.
         let stale: Vec<u64> = self
             .conns
@@ -537,6 +555,7 @@ impl Server {
                 if let Some(g) = d.grace.take() {
                     g.remove();
                 }
+                d.session = session;
                 d.conn = Some(id);
                 d.paused = false;
                 *d.route.lock().unwrap() = route;
@@ -590,9 +609,11 @@ impl Server {
         );
         match vm {
             Ok(vm) => {
+                self.opts.audit.record(&session, Event::MonitorCreate, None);
                 self.displays.insert(
                     cid,
                     Display {
+                        session,
                         generation,
                         width: w,
                         height: h,
@@ -832,6 +853,17 @@ impl Server {
                             mode.1,
                             mode.2
                         );
+                        let session = Session {
+                            session_id: conn.nonce.clone(),
+                            client_id,
+                            fingerprint: pin,
+                            source: conn.peer,
+                            width: mode.0,
+                            height: mode.1,
+                            refresh: mode.2,
+                        };
+                        self.opts.audit.record(&session, Event::Connect, None);
+                        conn.session = Some(session);
                         conn.client_id = Some(cid);
                         conn.mode = Some(mode);
                         self.ensure_display(id, video);
@@ -896,7 +928,10 @@ impl Server {
                         a: a @ 0..=1,
                         n: n @ (-1 | 1),
                     } => vm.axis_discrete(a, n),
-                    _ => (),
+                    _ => return,
+                }
+                if let Some(conn) = self.conns.get_mut(&id) {
+                    conn.inputs = conn.inputs.saturating_add(1);
                 }
             }
         }

@@ -224,6 +224,20 @@ Receivers discard replays. Addresses, traffic volume and timing remain visible.
 Compromised endpoints and privileged local recorders are outside this protection.
 Regulated deployments require separate assessment.
 
+### Audit log
+
+The server emits authenticated connect, disconnect, monitor creation and removal
+events to journald. Run
+`journalctl --user -u tonari.service -o json-pretty TONARI_EVENT=disconnect`
+for timestamps, session and client IDs, key fingerprints, addresses, geometry,
+refresh rate and the total number of input events dispatched to Mutter after
+coalescing motion. Key contents and pointer coordinates are excluded.
+
+Set `audit = file` under `[server]` to also append owner-only JSON Lines to
+`~/.local/state/tonari/audit.jsonl`. The previous 10 MiB generation is kept
+with suffix `.1`. Treat addresses as sensitive. Forward the journal to a
+separately administered collector if you require tamper resistance.
+
 ## Troubleshooting
 
 - `tonari doctor` on both machines.

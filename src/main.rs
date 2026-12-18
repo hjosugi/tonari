@@ -1,6 +1,7 @@
 //! tonari: use the screen, keyboard and mouse of one Linux PC as a
 //! low-latency wireless monitor and input devices for a GNOME machine.
 
+mod audit;
 mod client;
 mod config;
 mod crypto;
@@ -191,6 +192,7 @@ fn run(command: Command) -> anyhow::Result<()> {
             }
             networks.extend(allow);
             let opts = server::ServeOptions {
+                audit: audit::Audit::new(cfg.get("server", "audit"))?,
                 tls: crypto::server_context(&cfg)?,
                 listen: listen
                     .or(cfg.get_parsed("server", "listen")?)

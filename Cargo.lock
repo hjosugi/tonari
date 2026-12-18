@@ -1255,6 +1255,7 @@ dependencies = [
  "gstreamer",
  "gstreamer-video",
  "gtk4",
+ "libc",
  "log",
  "openssl",
  "serde",
