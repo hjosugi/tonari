@@ -200,6 +200,30 @@ Mutter に送ったイベントです。キー内容や座標は記録しませ�
 監査データには接続元などが含まれ、端末の利用者が変更できるため、
 証跡の保全が必要な場合は別途管理された収集先に転送してください。
 
+### FIPS モード
+
+両端で `tonari doctor --fips` を実行します。OpenSSL 3.x の FIPS provider
+と既定の `fips=yes` が有効で、必要な暗号が利用可能かを調べます。
+初回の鍵生成前から有効にし、クライアントとサービスの両方に同じポリシーを適用します。
+`--fips` または以下の設定で必須にすると、条件を満たさない場合は起動を拒否します。
+OS の FIPS フラグや OpenSSL の FIPS 既定値が有効な場合も自動で必須になります。
+
+```ini
+[security]
+fips = true
+```
+
+TLS 1.3 の鍵交換は P-256、署名は ECDSA、暗号は AES-256-GCM です。
+UDP 送信では FIPS provider の内部で IV を生成します。
+ML-KEM 必須の環境には対応していません。相手の設定は遠隔検証できません。
+
+**tonari は FIPS 140-2/3 の認証を取得していません。** 検証対象は
+指定の環境・設定で使う暗号モジュールです。実際のモジュールの版、証明書、
+運用条件を [OpenSSL の手引き](https://docs.openssl.org/3.0/man7/fips_module/)
+と [CMVP](https://csrc.nist.gov/projects/cryptographic-module-validation-program/validated-modules/search)
+で確認してください。配布物はシステムの OpenSSL 3 を利用します。
+Tailscale、GTK、GStreamer、VA-API はこの確認の対象外です。
+
 ## 困ったとき
 
 - 両方の機械で `tonari doctor` を実行する。
@@ -211,6 +235,7 @@ Mutter に送ったイベントです。キー内容や座標は記録しませ�
 
 ```sh
 cargo test
+cargo test --release packet_cost -- --ignored --nocapture
 cargo build --release --bins --examples
 scripts/e2e.sh     # 入れ子の headless mutter で、モニター・映像・入力・遅延を確認
 ```

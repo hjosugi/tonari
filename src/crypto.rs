@@ -9,10 +9,11 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use anyhow::{Context, Result, ensure};
 use openssl::asn1::Asn1Time;
 use openssl::bn::{BigNum, MsbOption};
+use openssl::cipher::Cipher;
+use openssl::cipher_ctx::CipherCtx;
 use openssl::hash::{MessageDigest, hash};
 use openssl::pkey::{PKey, Private};
 use openssl::ssl::{ErrorCode, Ssl, SslContext, SslMethod, SslStream, SslVerifyMode, SslVersion};
-use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
 use openssl::x509::{X509, X509Name, X509Ref};
 
 use crate::config::Config;
@@ -56,7 +57,11 @@ impl Identity {
 
     fn load() -> Result<Self> {
         let path = Config::path().with_file_name("identity.pem");
-        match fs::File::open(&path) {
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
             Ok(mut file) => {
                 let meta = file.metadata()?;
                 ensure!(
@@ -112,7 +117,10 @@ impl Identity {
         ctx.set_verify_callback(
             SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
             move |_, chain| {
-                chain.error_depth() == 0
+                (chain.error() == openssl::x509::X509VerifyResult::OK
+                    || chain.error().as_raw()
+                        == openssl_sys::X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT)
+                    && chain.error_depth() == 0
                     && chain
                         .current_cert()
                         .and_then(|cert| fingerprint(cert).ok())
@@ -244,90 +252,98 @@ fn keys(ssl: &openssl::ssl::SslRef, id: &str) -> Result<(Sealer, Opener)> {
     } else {
         (punch, video)
     };
-    Ok((
-        Sealer {
-            key: tx,
-            counter: 0,
-        },
-        Opener {
-            key: rx,
-            highest: 0,
-            seen: 0,
-        },
-    ))
+    Ok((Sealer::new(tx)?, Opener::new(rx)?))
 }
 
-// Wire: 64-bit big-endian counter | ciphertext | 128-bit tag. Distinct
-// exporter keys in each direction. Never clone or reset a live counter.
+// Big-endian sequence (AAD) | IV | encrypted RTP or punch | GCM tag.
+// 32 bytes + 1200 byte RTP + 48 byte IPv6/UDP header fit a 1280 byte MTU.
+// Each direction has its own key. Never clone or reset a live counter.
 pub struct Sealer {
-    key: [u8; 32],
-    counter: u64,
+    ctx: CipherCtx,
+    internal_iv_key: Option<[u8; 32]>,
+    counter: u32,
 }
 
 pub struct Opener {
-    key: [u8; 32],
-    highest: u64,
+    ctx: CipherCtx,
+    highest: u32,
     seen: u128,
 }
 
-fn iv(counter: u64) -> [u8; 12] {
-    let mut iv = [0; 12];
-    iv[4..].copy_from_slice(&counter.to_be_bytes());
-    iv
-}
-
 impl Sealer {
+    fn new(key: [u8; 32]) -> Result<Self> {
+        let mut ctx = CipherCtx::new()?;
+        ctx.encrypt_init(Some(Cipher::aes_256_gcm()), Some(&key), None)?;
+        Ok(Self {
+            ctx,
+            internal_iv_key: crate::fips::enabled().then_some(key),
+            counter: 0,
+        })
+    }
+
     pub fn seal(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.counter = self
+            .counter
+            .checked_add(1)
+            .context("packet limit reached: reconnect")?;
+        let seq = self.counter.to_be_bytes();
+        let mut out = vec![0; packet.len() + 32];
+        out[..4].copy_from_slice(&seq);
+        if let Some(key) = &self.internal_iv_key {
+            // A fresh cipher initialization lets the FIPS provider generate
+            // the IV inside the module. Never retry with an external IV.
+            self.ctx
+                .encrypt_init(Some(Cipher::aes_256_gcm()), Some(key), None)?;
+        } else {
+            out[12..16].copy_from_slice(&seq);
+            self.ctx.encrypt_init(None, None, Some(&out[4..16]))?;
+        }
+        self.ctx.cipher_update(&seq, None)?;
+        let n = self.ctx.cipher_update(packet, Some(&mut out[16..]))?;
         ensure!(
-            self.counter < u32::MAX as u64,
-            "packet limit reached: reconnect"
+            n == packet.len() && self.ctx.cipher_final(&mut [0; 16])? == 0,
+            "unexpected GCM length"
         );
-        self.counter += 1;
-        let mut tag = [0; 16];
-        let mut out = self.counter.to_be_bytes().to_vec();
-        out.extend(encrypt_aead(
-            Cipher::aes_256_gcm(),
-            &self.key,
-            Some(&iv(self.counter)),
-            &[],
-            packet,
-            &mut tag,
-        )?);
-        out.extend(tag);
+        if self.internal_iv_key.is_some() {
+            out[4..16].copy_from_slice(&crate::fips::generated_iv(&self.ctx)?);
+        }
+        self.ctx.tag(&mut out[16 + n..])?;
         Ok(out)
     }
 }
 
 impl Opener {
+    fn new(key: [u8; 32]) -> Result<Self> {
+        let mut ctx = CipherCtx::new()?;
+        ctx.decrypt_init(Some(Cipher::aes_256_gcm()), Some(&key), None)?;
+        Ok(Self {
+            ctx,
+            highest: 0,
+            seen: 0,
+        })
+    }
+
     pub fn open(&mut self, wire: &[u8]) -> Option<Vec<u8>> {
-        if wire.len() < 24 {
+        if wire.len() < 32 || wire.len() > 1232 {
             return None;
         }
-        let counter = u64::from_be_bytes(wire[..8].try_into().ok()?);
+        let counter = u32::from_be_bytes(wire[..4].try_into().ok()?);
         let age = self.highest.saturating_sub(counter);
-        if counter == 0
-            || counter > u32::MAX as u64
-            || age >= 128
-            || (counter <= self.highest && self.seen & (1 << age) != 0)
-        {
+        if counter == 0 || age >= 128 || (counter <= self.highest && self.seen & (1 << age) != 0) {
             return None;
         }
-        let (data, tag) = wire[8..].split_at(wire.len() - 24);
-        let packet = decrypt_aead(
-            Cipher::aes_256_gcm(),
-            &self.key,
-            Some(&iv(counter)),
-            &[],
-            data,
-            tag,
-        )
-        .ok()?;
-        // Move the replay window only after verifying the authentication tag.
+        let (data, tag) = wire[16..].split_at(wire.len() - 32);
+        self.ctx.decrypt_init(None, None, Some(&wire[4..16])).ok()?;
+        self.ctx.cipher_update(&wire[..4], None).ok()?;
+        self.ctx.set_tag(tag).ok()?;
+        let mut packet = vec![0; data.len()];
+        let n = self.ctx.cipher_update(data, Some(&mut packet)).ok()?;
+        if self.ctx.cipher_final(&mut [0; 16]).ok()? != 0 || n != data.len() {
+            return None;
+        }
+        // Only release plaintext and advance the window after authentication.
         if counter > self.highest {
-            self.seen = self
-                .seen
-                .checked_shl((counter - self.highest) as u32)
-                .unwrap_or(0);
+            self.seen = self.seen.checked_shl(counter - self.highest).unwrap_or(0);
             self.highest = counter;
         }
         self.seen |= 1 << age;
@@ -353,6 +369,58 @@ mod tests {
             .connect(b)
             .map_err(|e| anyhow::anyhow!("{e}"));
         (worker.join().unwrap(), stream)
+    }
+
+    #[test]
+    fn control_wire_is_tls_even_for_goodbye() -> Result<()> {
+        use crate::proto::{Msg, encode};
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut a = TcpStream::connect(listener.local_addr()?)?;
+        let (mut b, _) = listener.accept()?;
+        for socket in [&a, &b] {
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+        }
+        let server = Identity::generate()?;
+        let client = Identity::generate()?;
+        let sctx = server.context(vec![fingerprint(&client.cert)?])?;
+        let cctx = client.context(vec![fingerprint(&server.cert)?])?;
+        let mut s = Control::new(&sctx, true, Outbox::new(b.try_clone()?))?;
+        let mut c = Control::new(&cctx, false, Outbox::new(a.try_clone()?))?;
+        let mut buf = [0; 16384];
+        c.receive(&[])?;
+        while !s.established() {
+            let n = b.read(&mut buf)?;
+            ensure!(n > 0, "unexpected EOF");
+            for chunk in buf[..n].chunks(33) {
+                assert!(s.receive(chunk)?.is_empty());
+            }
+            if !s.established() {
+                while !c.established() {
+                    let n = a.read(&mut buf)?;
+                    ensure!(n > 0, "unexpected EOF");
+                    assert!(c.receive(&buf[..n])?.is_empty());
+                }
+            }
+        }
+        for msg in [Msg::Key { k: 30, p: true }, Msg::Bye] {
+            let clear = encode(&msg);
+            c.send(&clear);
+            b.read_exact(&mut buf[..5])?;
+            assert_eq!(buf[0], 23); // TLS application_data
+            let len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+            b.read_exact(&mut buf[5..5 + len])?;
+            let record = &buf[..5 + len];
+            assert!(!record.windows(clear.len()).any(|w| w == clear));
+            assert_eq!(s.receive(record)?, clear);
+            // A captured TLS record cannot dispatch the input a second time.
+            if matches!(msg, Msg::Bye) {
+                assert!(s.receive(record).is_err());
+            }
+        }
+        let mut legacy = Control::new(&sctx, true, Outbox::new(b))?;
+        assert!(legacy.receive(&encode(&Msg::Bye)).is_err());
+        Ok(())
     }
 
     #[test]
@@ -390,15 +458,8 @@ mod tests {
 
     #[test]
     fn reject_corruption_replay_and_counter_wrap() -> Result<()> {
-        let mut tx = Sealer {
-            key: [7; 32],
-            counter: 0,
-        };
-        let mut rx = Opener {
-            key: tx.key,
-            highest: 0,
-            seen: 0,
-        };
+        let mut tx = Sealer::new([7; 32])?;
+        let mut rx = Opener::new([7; 32])?;
         let a = tx.seal(b"a")?;
         let b = tx.seal(b"b")?;
         for i in 0..a.len() {
@@ -414,7 +475,7 @@ mod tests {
         tx.counter += 128;
         assert!(rx.open(&tx.seal(b"next")?).is_some());
         assert!(rx.open(&late).is_none());
-        tx.counter = u32::MAX as u64;
+        tx.counter = u32::MAX;
         assert!(tx.seal(b"overflow").is_err());
         Ok(())
     }
@@ -422,15 +483,8 @@ mod tests {
     #[test]
     #[ignore = "run with --release --ignored --nocapture for timings"]
     fn packet_cost() -> Result<()> {
-        let mut tx = Sealer {
-            key: [7; 32],
-            counter: 0,
-        };
-        let mut rx = Opener {
-            key: tx.key,
-            highest: 0,
-            seen: 0,
-        };
+        let mut tx = Sealer::new([7; 32])?;
+        let mut rx = Opener::new([7; 32])?;
         let data = [0x44; 1200];
         let mut times = Vec::new();
         for _ in 0..101 {

@@ -6,6 +6,7 @@ mod client;
 mod config;
 mod crypto;
 mod doctor;
+mod fips;
 mod geometry;
 mod inputmap;
 mod link;
@@ -30,6 +31,9 @@ pub const APP_ID: &str = "io.github.hjosugi.tonari";
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
 struct Cli {
+    /// Require OpenSSL 3 system FIPS policy and provider, fail closed otherwise
+    #[arg(long, global = true)]
+    fips: bool,
     /// More logging (repeat for debug output)
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
     verbose: u8,
@@ -146,7 +150,7 @@ fn main() {
     )
     .format_target(false)
     .init();
-    if let Err(e) = run(cli.command) {
+    if let Err(e) = run(cli.command, cli.fips) {
         eprintln!("tonari: {e:#}");
         std::process::exit(1);
     }
@@ -162,8 +166,10 @@ fn host_from(arg: Option<String>, cfg: &Config) -> anyhow::Result<String> {
         })
 }
 
-fn run(command: Command) -> anyhow::Result<()> {
-    let cfg = Config::load();
+fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
+    let cfg = Config::load()?;
+    let required = require_fips || cfg.get_parsed("security", "fips")?.unwrap_or(false);
+    fips::check(required, matches!(command, Command::Doctor { .. }))?;
     match command {
         Command::Serve {
             listen,

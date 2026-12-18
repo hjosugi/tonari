@@ -238,6 +238,31 @@ Set `audit = file` under `[server]` to also append owner-only JSON Lines to
 with suffix `.1`. Treat addresses as sensitive. Forward the journal to a
 separately administered collector if you require tamper resistance.
 
+### FIPS mode
+
+Configure the system OpenSSL 3.x FIPS provider and the default `fips=yes`
+property **before generating identities**. Check both ends with
+`tonari doctor --fips`, including the service's environment. Require this policy
+with `--fips` or the config below. A missing provider or policy prevents
+startup. The kernel FIPS flag or OpenSSL FIPS defaults also trigger enforcement.
+
+```ini
+[security]
+fips = true
+```
+
+TLS 1.3 uses P-256 ECDHE, ECDSA and AES-256-GCM. In this mode the FIPS
+provider generates UDP encryption IVs internally. Deployments requiring ML-KEM
+are unsupported. The local check cannot attest to the remote configuration.
+
+**tonari has no FIPS 140-2/3 certification.** Validation applies to specific
+cryptographic modules under their documented operating conditions. Verify the
+installed module, certificate and security policy against the
+[OpenSSL guide](https://docs.openssl.org/3.0/man7/fips_module/) and
+[CMVP](https://csrc.nist.gov/projects/cryptographic-module-validation-program/validated-modules/search).
+Release builds link to system OpenSSL 3. The check excludes Tailscale, GTK,
+GStreamer and VA-API.
+
 ## Troubleshooting
 
 - `tonari doctor` on both machines.
@@ -254,6 +279,7 @@ separately administered collector if you require tamper resistance.
 
 ```sh
 cargo test
+cargo test --release packet_cost -- --ignored --nocapture
 cargo build --release --bins --examples
 scripts/e2e.sh     # nested headless mutter: monitor, video, input, latency
 ```

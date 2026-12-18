@@ -30,10 +30,11 @@ impl Config {
         base.join("tonari").join("config")
     }
 
-    pub fn load() -> Config {
+    pub fn load() -> anyhow::Result<Config> {
         match std::fs::read_to_string(Self::path()) {
-            Ok(text) => Self::parse(&text),
-            Err(_) => Config::default(),
+            Ok(text) => Ok(Self::parse(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e.into()),
         }
     }
 
