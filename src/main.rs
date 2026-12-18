@@ -122,6 +122,14 @@ enum Command {
         #[arg(long)]
         latency: bool,
     },
+    /// Update this user installation and restart an active server
+    Update,
+    /// Remove tonari, including its settings, pairing keys and local audit files
+    Uninstall {
+        /// Preserve settings, pairing keys and state
+        #[arg(long)]
+        keep_data: bool,
+    },
     /// Create or show the local SHA-256 public key fingerprint for pairing
     Identity,
     /// Show or hide a running client window
@@ -167,6 +175,35 @@ fn host_from(arg: Option<String>, cfg: &Config) -> anyhow::Result<String> {
 }
 
 fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
+    // Maintenance must work even when a config or provider is broken.
+    if matches!(command, Command::Update | Command::Uninstall { .. }) {
+        let exe = std::env::current_exe()?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("no binary directory"))?;
+        let home =
+            PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("missing HOME"))?);
+        let expected = std::env::var_os("TONARI_BIN_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/bin"));
+        anyhow::ensure!(
+            expected.join("tonari").canonicalize().ok().as_ref() == Some(&exe) && dir == expected,
+            "use install.sh or set TONARI_BIN_DIR to the directory of your user installation"
+        );
+        let mut sh = std::process::Command::new("sh");
+        sh.arg("-c");
+        if let Command::Uninstall { keep_data } = command {
+            sh.arg(include_str!("../uninstall.sh")).arg("uninstall.sh");
+            if keep_data {
+                sh.arg("--keep-data");
+            }
+        } else {
+            sh.arg(include_str!("../install.sh"))
+                .args(["install.sh", "update"]);
+        }
+        anyhow::ensure!(sh.status()?.success(), "maintenance failed");
+        return Ok(());
+    }
     let cfg = Config::load()?;
     let required = require_fips || cfg.get_parsed("security", "fips")?.unwrap_or(false);
     fips::check(required, matches!(command, Command::Doctor { .. }))?;
@@ -292,6 +329,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             // A separate id so probing never takes over the window's monitor.
             probe::run(opts, ip, format!("{}-probe", config::client_id()?))
         }
+        Command::Update | Command::Uninstall { .. } => unreachable!(),
         Command::Identity => {
             println!("{}", crypto::identity()?);
             Ok(())

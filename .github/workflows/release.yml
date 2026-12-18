@@ -25,7 +25,7 @@ jobs:
       - name: Package
         run: |
           mkdir dist
-          cp target/release/tonari README.md README.ja.md LICENSE dist/
+          cp target/release/tonari install.sh update.sh uninstall.sh README.md README.ja.md LICENSE dist/
           tar -C dist -czf tonari-x86_64-linux.tar.gz .
           sha256sum tonari-x86_64-linux.tar.gz > tonari-x86_64-linux.tar.gz.sha256
       - name: Publish

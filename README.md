@@ -39,6 +39,8 @@ other screen.
 
 ## Measured latency
 
+The table is the 0.1 baseline. A separate encrypted 720p run on the same machine measured 24 ms median and 26 ms p95 across 299 frames.
+
 From an application drawing a frame on the remote monitor to that frame being
 decoded on the client, measured with `scripts/e2e.sh` (the test app paints the
 clock into each frame and the probe reads it back), both ends on one ThinkPad
@@ -95,30 +97,32 @@ tonari setup server   # or: tonari setup client
 
 ### Update
 
-Run the same install command again; it replaces the binary with the latest
-release.
-
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- server   # or: client
+tonari update
 ```
+
+The updater detects the installed roles, checks the archive SHA-256 and
+replaces the binary while preserving settings and keys. An active server
+restarts, interrupting connections. Relaunch open clients. For the first
+upgrade from 0.1, run `./update.sh` in this checkout or repeat the install
+command above.
 
 ### Uninstall
 
+Close the client first, then run
+
 ```sh
-# server role: stop and disable the service
-systemctl --user disable --now tonari.service
-
-# server role: remove the service unit
-rm -f ~/.config/systemd/user/tonari.service
-systemctl --user daemon-reload
-
-# client role: remove the desktop entry
-rm -f ~/.local/share/applications/io.github.hjosugi.tonari.desktop
-
-# remove the binary, config and state (both roles)
-rm -f ~/.local/bin/tonari
-rm -rf ~/.config/tonari ~/.local/state/tonari
+tonari uninstall
 ```
+
+**This also removes settings, pairing keys, the client ID and local audit files
+by default.** Use `tonari uninstall --keep-data` to preserve these for a
+reinstall. System packages, system journal entries and unrelated files remain.
+Remove trust entries on the other machine separately.
+
+From a checkout you can also run `./install.sh server` or `./install.sh client`,
+`./update.sh` and `./uninstall.sh`. Reuse the same `TONARI_BIN_DIR` and XDG
+paths for custom installations.
 
 ### Pairing and upgrading from 0.1
 

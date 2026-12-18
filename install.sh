@@ -13,12 +13,29 @@ set -eu
 
 ROLE=${1:-}
 case "$ROLE" in
-    server|client|"") ;;
-    *) echo "usage: install.sh [server|client]" >&2; exit 2 ;;
+    server|client|update|"") ;;
+    *) echo "usage: install.sh [server|client|update]" >&2; exit 2 ;;
 esac
 
 REPO=hjosugi/tonari
 BIN_DIR=${TONARI_BIN_DIR:-$HOME/.local/bin}
+case "$BIN_DIR" in /*) ;; *) echo "TONARI_BIN_DIR must be absolute" >&2; exit 2 ;; esac
+updating=false
+restart=false
+if [ "$ROLE" = update ]; then
+    updating=true
+    [ -x "$BIN_DIR/tonari" ] || { echo "tonari is not installed in $BIN_DIR" >&2; exit 1; }
+    unit=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/tonari.service
+    entry=${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.hjosugi.tonari.desktop
+    ROLE=
+    if [ -f "$unit" ] && grep -Fxq "ExecStart=$BIN_DIR/tonari serve" "$unit"; then
+        ROLE=server
+        if systemctl --user is-active --quiet tonari.service; then restart=true; fi
+    fi
+    if [ -f "$entry" ] && grep -Fxq "Exec=$BIN_DIR/tonari connect" "$entry"; then
+        ROLE=client  # client package set includes all server dependencies
+    fi
+fi
 ARCH=$(uname -m)
 case "$ARCH" in
     x86_64) ;;
@@ -72,7 +89,12 @@ install_deps() {
 }
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+staged=
+cleanup() {
+    [ -z "$staged" ] || rm -f -- "$staged"
+    rm -rf -- "$TMP"
+}
+trap cleanup EXIT
 URL="https://github.com/$REPO/releases/latest/download/tonari-x86_64-linux.tar.gz"
 echo "downloading $URL"
 curl -fsSL "$URL" -o "$TMP/tonari.tar.gz"
@@ -81,14 +103,21 @@ expected=$(awk 'NR == 1 {print $1}' "$TMP/checksum")
 actual=$(sha256sum "$TMP/tonari.tar.gz" | awk '{print $1}')
 [ -n "$actual" ] && [ "$actual" = "$expected" ] || { echo "checksum mismatch" >&2; exit 1; }
 tar -xzf "$TMP/tonari.tar.gz" -C "$TMP" ./tonari
+[ -f "$TMP/tonari" ] && [ ! -L "$TMP/tonari" ] || { echo "invalid package" >&2; exit 1; }
 if [ -n "$ROLE" ]; then install_deps; fi
-"$TMP/tonari" --version
 mkdir -p "$BIN_DIR"
-install -m 755 "$TMP/tonari" "$BIN_DIR/tonari"
+staged=$(mktemp "$BIN_DIR/.tonari.XXXXXXXX")
+install -m 755 "$TMP/tonari" "$staged"
+"$staged" identity --help >/dev/null || { echo "release lacks pairing support" >&2; exit 1; }
+mv -fT -- "$staged" "$BIN_DIR/tonari"
+staged=
 echo "installed $BIN_DIR/tonari ($("$BIN_DIR/tonari" --version))"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) echo "note: $BIN_DIR is not on PATH" ;; esac
 
-if [ -n "$ROLE" ]; then
+if [ "$updating" = true ]; then
+    if [ "$restart" = true ]; then systemctl --user restart tonari.service; fi
+    echo "Relaunch any running client to use the new version."
+elif [ -n "$ROLE" ]; then
     "$BIN_DIR/tonari" setup "$ROLE"
     echo "Verify fingerprints and pair both ends: https://github.com/hjosugi/tonari#pairing-and-upgrading-from-01"
 fi

@@ -24,6 +24,8 @@ tonari は、ある Linux PC の画面・キーボード・マウスを、隣の
 
 ## 測った遅延
 
+表は 0.1 系の測定値です。同じ端末で暗号化を有効にした 720p の試験では、299 フレームで中央値 24 ms、95 パーセンタイル 26 ms でした。
+
 リモートのモニター上でアプリが 1 フレーム描いてから、そのフレームがクライアントで復号されるまでの時間です。`scripts/e2e.sh` で測りました。テスト用アプリが各フレームに時刻を描き、probe が復号した映像からそれを読み取ります。両端とも ThinkPad X13 Gen 1 (Ryzen 5 PRO 4650U、Radeon Vega、mutter 51.1、GStreamer 1.28.9) の 1 台で動かし、H.264 20 Mbit/s です。
 
 | 解像度 | 中央値 | 95 パーセンタイル |
@@ -69,29 +71,29 @@ tonari setup server   # または tonari setup client
 
 ### アップデート
 
-同じインストールコマンドをもう一度実行すれば、最新リリースに入れ替わります。
-
 ```sh
-curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh -s -- server   # または client
+tonari update
 ```
+
+役割の指定は不要です。配布ファイルの SHA-256 を照合し、鍵と設定を残して本体を入れ替えます。
+稼働中のサーバーは再起動し、接続が一度切れます。クライアントは開き直してください。
+0.1 系からの初回更新は、リポジトリで `./update.sh` を実行するか、上のインストールコマンドを再実行します。
 
 ### アンインストール
 
+クライアントを終了してから実行します。
+
 ```sh
-# サーバー役: サービスを止めて無効化
-systemctl --user disable --now tonari.service
-
-# サーバー役: サービスユニットを削除
-rm -f ~/.config/systemd/user/tonari.service
-systemctl --user daemon-reload
-
-# クライアント役: アプリ一覧の項目を削除
-rm -f ~/.local/share/applications/io.github.hjosugi.tonari.desktop
-
-# 本体・設定・状態を削除 (両役共通)
-rm -f ~/.local/bin/tonari
-rm -rf ~/.config/tonari ~/.local/state/tonari
+tonari uninstall
 ```
+
+**既定でペアリング鍵、設定、端末 ID とローカルの監査ファイルも削除します。**
+再インストール時に使うデータを残す場合だけ `tonari uninstall --keep-data` を使います。
+OS のパッケージ、journald の記録、その他のファイルは残ります。相手機の登録は相手機で削除してください。
+
+リポジトリからは `./install.sh server` または `./install.sh client`、
+`./update.sh`、`./uninstall.sh` も使えます。保存先を変えた場合は同じ
+`TONARI_BIN_DIR` と XDG の設定を使ってください。
 
 ### 初回のペアリングと 0.1 からの移行
 

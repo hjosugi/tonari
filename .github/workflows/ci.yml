@@ -25,4 +25,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - run: shellcheck install.sh scripts/e2e.sh
+      - run: shellcheck install.sh update.sh uninstall.sh scripts/*.sh
+      - run: cargo build --locked && scripts/test-install.sh

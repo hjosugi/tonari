@@ -1,0 +1,71 @@
+#!/bin/sh
+# Exercise the real CLI and scripts with a disposable HOME, a local package,
+# no package installation and no access to a real systemd user manager.
+set -eu
+cd "$(dirname "$0")/.."
+exe=$(realpath "${1:-${CARGO_TARGET_DIR:-target}/debug/tonari}")
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+export HOME="$work/home" XDG_STATE_HOME="$work/state" XDG_DATA_HOME="$work/data"
+export XDG_CONFIG_HOME="$work/config" TONARI_BIN_DIR="$work/bin"
+export PATH="$work/tools:$PATH" FIXTURE="$work"
+mkdir -p "$work/tools" "$work/pkg" "$HOME"
+cp "$exe" "$work/pkg/tonari"
+tar -C "$work/pkg" -czf "$work/test.tar.gz" .
+sha256sum "$work/test.tar.gz" > "$work/test.sha256"
+cat > "$work/tools/curl" <<'SH'
+#!/bin/sh
+set -eu
+case "$2" in
+    *.sha256) cp "$FIXTURE/test.sha256" "$4" ;;
+    *.tar.gz) cp "$FIXTURE/test.tar.gz" "$4" ;;
+    *) exit 1 ;;
+esac
+SH
+cat > "$work/tools/systemctl" <<'SH'
+#!/bin/sh
+echo "$*" >> "$FIXTURE/service.log"
+case "$*" in *is-active*) test ! -f "$FIXTURE/inactive" ;; esac
+SH
+printf '#!/bin/sh\nexit 0\n' > "$work/tools/pacman"
+printf '#!/bin/sh\nexit 1\n' > "$work/tools/sudo"
+chmod +x "$work"/tools/*
+bin=$TONARI_BIN_DIR/tonari
+cfg=$XDG_CONFIG_HOME/tonari
+state=$XDG_STATE_HOME/tonari
+unit=$XDG_CONFIG_HOME/systemd/user/tonari.service
+entry=$XDG_DATA_HOME/applications/io.github.hjosugi.tonari.desktop
+
+./install.sh client >/dev/null
+[ -s "$entry" ] && [ -x "$bin" ] || exit 1
+pin=$("$bin" identity)
+echo '[client]' > "$cfg/config"
+./update.sh >/dev/null
+if grep -q tonari.service "$work/service.log" 2>/dev/null; then exit 1; fi
+./install.sh server >/dev/null
+[ -s "$unit" ]
+: > "$work/service.log"
+"$bin" update >/dev/null
+grep -Fxq -- '--user restart tonari.service' "$work/service.log"
+touch "$work/inactive"
+: > "$work/service.log"
+./update.sh >/dev/null
+if grep -Eq 'restart|enable' "$work/service.log"; then exit 1; fi
+[ "$pin" = "$("$bin" identity)" ]
+echo bad > "$work/test.sha256"
+if ./update.sh >/dev/null 2>&1; then exit 1; fi
+[ "$pin" = "$("$bin" identity)" ]
+"$bin" uninstall --keep-data
+[ -s "$cfg/identity.pem" ] && [ -s "$cfg/config" ] || exit 1
+for file in "$unit" "$entry" "$bin"; do [ ! -e "$file" ]; done
+grep -Fxq -- '--user disable --now tonari.service' "$work/service.log"
+sha256sum "$work/test.tar.gz" > "$work/test.sha256"
+./install.sh client >/dev/null
+[ "$pin" = "$("$bin" identity)" ]
+mkdir -p "$state"
+touch "$state/client-id" "$state/audit.jsonl" "$state/audit.jsonl.1" "$cfg/unrelated"
+"$bin" uninstall
+for file in "$entry" "$bin" "$cfg/identity.pem" "$cfg/config" "$state"; do [ ! -e "$file" ]; done
+[ -e "$cfg/unrelated" ]
+./uninstall.sh
+echo "install, update, uninstall: ok"
