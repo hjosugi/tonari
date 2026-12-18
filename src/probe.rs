@@ -188,7 +188,14 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
             Some(l) => l.close_with_bye(),
             None => {}
         }
-        st.borrow_mut().receiver = None;
+        // The deadline can run before the last one-second sampler. Account
+        // for the remaining frames, including probes lasting just one second.
+        let mut state = st.borrow_mut();
+        if let Some(receiver) = state.receiver.take() {
+            let (frames, bytes) = receiver.take_stats();
+            state.frames += frames;
+            state.bytes += bytes;
+        }
         ml.quit();
     });
 

@@ -125,6 +125,14 @@ pub struct PressedSet {
 }
 
 impl PressedSet {
+    pub fn update(&mut self, code: u32, pressed: bool) -> bool {
+        if pressed {
+            self.press(code)
+        } else {
+            self.release(code)
+        }
+    }
+
     pub fn press(&mut self, code: u32) -> bool {
         self.down.insert(code)
     }

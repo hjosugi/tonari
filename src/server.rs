@@ -23,6 +23,7 @@ use gtk4::{gio, glib};
 
 use crate::audit::{Audit, Event, Session};
 use crate::crypto::{Control, Opener, Sealer};
+use crate::inputmap::PressedSet;
 use crate::media::{self, Codec, SenderSettings};
 use crate::mutter::VirtualMonitor;
 use crate::net::{self, Outbox};
@@ -71,10 +72,14 @@ impl Conn {
 struct Route {
     addr: Option<SocketAddr>,
     video: Sealer,
+    last_packet: Instant,
+    recovering: bool,
     failed: bool,
 }
 
 struct Display {
+    keys: PressedSet,
+    buttons: PressedSet,
     session: Session,
     generation: u64,
     width: u32,
@@ -88,7 +93,6 @@ struct Display {
     enc: Option<gst::Element>,
     route: Arc<Mutex<Option<Route>>>,
     ready: bool,
-
     paused: bool,
     open: bool,
     last_keyframe: Option<Instant>,
@@ -123,10 +127,23 @@ impl Display {
         if want_open == self.open {
             return;
         }
+        if !want_open && let Some(vm) = &self.vm {
+            // During grace the virtual input devices stay alive. A lost key-up
+            // must not leave a modifier down or let the compositor repeat it.
+            for key in self.keys.release_all() {
+                vm.key(key, false);
+            }
+            for button in self.buttons.release_all() {
+                vm.button(button, false);
+            }
+        }
         self.open = want_open;
         self.hold.store(!want_open, Ordering::Relaxed);
         log::info!("video {}", if want_open { "flowing" } else { "held" });
         if want_open {
+            if let Some(r) = self.route.lock().unwrap().as_mut() {
+                r.last_packet = Instant::now();
+            }
             self.force_keyframe(true);
         }
     }
@@ -231,7 +248,7 @@ impl Server {
             glib::ControlFlow::Continue
         });
         let w = Rc::downgrade(&server);
-        glib::timeout_add_local(Duration::from_secs(1), move || {
+        glib::timeout_add_local(Duration::from_millis(250), move || {
             if let Some(s) = w.upgrade() {
                 s.borrow_mut().tick();
             }
@@ -508,14 +525,45 @@ impl Server {
             .filter(|(_, c)| now - c.last_seen > LIVENESS_TIMEOUT)
             .map(|(&id, _)| id)
             .collect();
-        let failed: Vec<_> = self
-            .displays
-            .values()
-            .filter(|d| d.route.lock().unwrap().as_ref().is_some_and(|r| r.failed))
-            .filter_map(|d| d.conn)
-            .collect();
-        for id in failed {
-            self.close_conn(id, "video encryption failed or key exhausted", false);
+        let mut failures = Vec::new();
+        for (cid, d) in self.displays.iter_mut().filter(|(_, d)| d.open) {
+            let mut route = d.route.lock().unwrap();
+            let Some(r) = route.as_mut() else { continue };
+            if r.failed {
+                failures.push((
+                    cid.clone(),
+                    d.generation,
+                    "video encryption failed or key exhausted",
+                ));
+                continue;
+            }
+            // Expect keepalives every 100 ms even on a static desktop.
+            // Restart once after a PipeWire stall, preserving the UDP key and
+            // counter. Never hold the route lock while joining a streaming thread.
+            let idle = now.saturating_duration_since(r.last_packet);
+            if r.recovering {
+                if idle > Duration::from_secs(2) {
+                    failures.push((cid.clone(), d.generation, "capture stalled after restart"));
+                }
+            } else if idle > Duration::from_millis(650)
+                && let Some(p) = &d.pipeline
+            {
+                r.recovering = true;
+                r.last_packet = now;
+                drop(route);
+                log::warn!("restarting stalled capture");
+                if p.set_state(gst::State::Null)
+                    .and_then(|_| p.set_state(gst::State::Playing))
+                    .is_err()
+                {
+                    failures.push((cid.clone(), d.generation, "cannot restart capture"));
+                } else {
+                    d.force_keyframe(true);
+                }
+            }
+        }
+        for (cid, generation, reason) in failures {
+            self.display_failed(&cid, generation, reason);
         }
         for id in dead {
             self.close_conn(id, "no traffic", false);
@@ -547,6 +595,8 @@ impl Server {
         let route = Some(Route {
             addr: None,
             video,
+            last_packet: Instant::now(),
+            recovering: false,
             failed: false,
         });
         if let Some(d) = self.displays.get_mut(&cid) {
@@ -613,6 +663,8 @@ impl Server {
                 self.displays.insert(
                     cid,
                     Display {
+                        keys: PressedSet::default(),
+                        buttons: PressedSet::default(),
                         session,
                         generation,
                         width: w,
@@ -685,6 +737,8 @@ impl Server {
                 let addr = r.addr?;
                 match r.video.seal(&data) {
                     Ok(packet) => {
+                        r.last_packet = Instant::now();
+                        r.recovering = false;
                         let _ = socket.send_to(&packet, addr);
                     }
                     Err(_) => {
@@ -914,11 +968,11 @@ impl Server {
                     Msg::Button {
                         b: b @ 0x110..=0x114,
                         p,
-                    } => vm.button(b, p),
+                    } if d.buttons.update(b, p) => vm.button(b, p),
                     Msg::Key {
                         k: k @ 1..=0x2ff,
                         p,
-                    } => vm.key(k, p),
+                    } if d.keys.update(k, p) => vm.key(k, p),
                     Msg::Scroll {
                         dx,
                         dy,

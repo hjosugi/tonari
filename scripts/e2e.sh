@@ -10,12 +10,12 @@ set -euo pipefail
 
 TONARI=$(realpath "${1:-${CARGO_TARGET_DIR:-target}/release/tonari}")
 LOGGER=${TONARI_E2E_LOGGER:-$(dirname "$TONARI")/examples/input-logger}
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/tonari-e2e.XXXXXX")
 PORT=${TONARI_E2E_PORT:-7391}
 # shellcheck disable=SC2046 # one word per job
 trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null' EXIT
 
 if [ -z "${TONARI_E2E_INNER:-}" ]; then
+    WORK=$(mktemp -d "${TMPDIR:-/tmp}/tonari-e2e.XXXXXX")
     export TONARI_E2E_INNER=1 TONARI_E2E_WORK=$WORK
     exec dbus-run-session -- "$0" "$TONARI"
 fi
@@ -41,8 +41,25 @@ printf '[server]\naudit = file\nclients = %s\n' "$client_pin" > "$WORK/server/to
 XDG_CONFIG_HOME="$WORK/server" GST_DEBUG=${TONARI_E2E_GST_DEBUG:-1} "$TONARI" -vv serve --listen 127.0.0.1 --allow 127.0.0.1 --port "$PORT" --grace 30 >"$WORK/server.log" 2>&1 &
 sleep 0.5
 
+echo "== reject an unpaired client before creating a monitor"
+mkdir -p "$WORK/stranger/tonari"
+cp "$WORK/client/tonari/config" "$WORK/stranger/tonari/config"
+if XDG_CONFIG_HOME="$WORK/stranger" "$TONARI" probe 127.0.0.1 --port "$PORT" --seconds 3 >"$WORK/stranger.log" 2>&1; then
+    echo "FAIL: unpaired client accepted"; exit 1
+fi
+grep -q 'TLS handshake failed' "$WORK/server.log" || { echo "FAIL: no TLS rejection"; exit 1; }
+[ ! -s "$WORK/state/tonari/audit.jsonl" ] || { echo "FAIL: unpaired session"; exit 1; }
+
 echo "== 1. video: create the monitor and keep it"
 "$TONARI" probe 127.0.0.1 --port "$PORT" --size 1280x720 --seconds 3 --keep
+
+echo "== GTK client on the nested display"
+GDK_BACKEND=wayland "$TONARI" -v connect 127.0.0.1 --port "$PORT" --size 1280x720 --windowed --no-grab >"$WORK/gtk.log" 2>&1 &
+GTK_PID=$!
+for _ in $(seq 100); do grep -q 'display caps:' "$WORK/gtk.log" && break; sleep 0.1; done
+kill "$GTK_PID" 2>/dev/null || true
+wait "$GTK_PID"
+grep -q 'display caps:' "$WORK/gtk.log" || { echo "FAIL: GTK received no frame"; exit 1; }
 
 echo "== 2. a window on the virtual monitor"
 GDK_BACKEND=wayland "$LOGGER" "$WORK/input.log" >"$WORK/logger.out" 2>&1 &
