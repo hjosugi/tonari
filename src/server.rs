@@ -33,6 +33,7 @@ const LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
 const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(150);
 
 pub struct ServeOptions {
+    pub keep_awake: bool,
     pub mirror: bool,
     pub allow_mirror: bool,
     pub clipboard: bool,
@@ -50,6 +51,7 @@ pub struct ServeOptions {
 }
 
 struct Conn {
+    sleep: Option<crate::power::Inhibitor>,
     edge: bool,
     repair: bool,
     clipboard: Option<crate::clipboard::Host>,
@@ -374,6 +376,7 @@ impl Server {
                 continue;
             };
             let conn = Conn {
+                sleep: None,
                 edge: false,
                 repair: false,
                 clipboard: None,
@@ -472,6 +475,12 @@ impl Server {
             }
         }
         if let Some(session) = &conn.session {
+            if let Some(lock) = conn.sleep.take()
+                && lock.release()
+            {
+                self.opts.audit.record(session, Event::SleepReleased, None);
+                log::info!("sleep inhibitor released for #{id}");
+            }
             self.opts
                 .audit
                 .record(session, Event::Disconnect, Some(conn.inputs));
@@ -978,6 +987,35 @@ impl Server {
             h: d.height,
         });
         d.force_keyframe(true);
+        // Only a paired client with a verified UDP route and a working
+        // display can keep the host awake. A paused viewer is still connected.
+        if self.opts.keep_awake {
+            let server = self.weak.clone();
+            conn.sleep = Some(crate::power::Inhibitor::request(move |result| {
+                let Some(server) = server.upgrade() else {
+                    return;
+                };
+                let mut server = server.borrow_mut();
+                let Some(conn) = server.conns.get_mut(&id) else {
+                    return;
+                };
+                let event = match result {
+                    Ok(lock) => {
+                        conn.sleep = Some(lock);
+                        log::info!("sleep inhibited for #{id}");
+                        Event::SleepInhibited
+                    }
+                    Err(e) => {
+                        conn.sleep = None;
+                        log::warn!("cannot inhibit sleep for #{id}: {e:#}");
+                        Event::SleepInhibitFailed
+                    }
+                };
+                if let Some(session) = &server.conns[&id].session {
+                    server.opts.audit.record(session, event, None);
+                }
+            }));
+        }
         if conn.edge {
             self.send_layout(id);
         }

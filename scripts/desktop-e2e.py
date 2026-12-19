@@ -2,6 +2,7 @@
 """Two disposable GNOME desktops. Requires Mutter, PyGObject and wl-clipboard."""
 import base64
 import os
+import signal
 import subprocess as sp
 import sys
 import tempfile
@@ -21,7 +22,8 @@ rd = "org.gnome.Mutter.RemoteDesktop"
 
 def launch(args, env, name, **kw):
     with (work / name).open("ab") as log:
-        job = sp.Popen(args, env=env, stderr=log, stdout=kw.pop("stdout", log), **kw)
+        job = sp.Popen(args, env=env, stderr=log, stdout=kw.pop("stdout", log),
+                       start_new_session=True, **kw)
     jobs.append(job)
     return job
 
@@ -118,6 +120,16 @@ try:
     assert "key Control_L\nkey Shift_L\nkey V" in (work/"input.log").read_text()
     assert host.paste() == outbound, "local paste did not reach the host"
     print("Ctrl+Shift+V and multiblock text OK")
+    for dy, flags in [(12., 4), (12., 4), (0., 5)]:  # two fingers, then lift
+        client.call("NotifyPointerAxis", "(ddu)", (0., dy, flags))
+    client.call("NotifyPointerAxisDiscrete", "(ui)", (0, 1))
+    wait_for(lambda: {"scroll Smooth", "scroll Down"} <= set((work/"input.log").read_text().splitlines()))
+    client.move(640, 14)  # title bar
+    before = (work/"input.log").read_bytes()
+    client.call("NotifyPointerAxis", "(ddu)", (0., 12., 4))
+    time.sleep(.3)
+    assert (work/"input.log").read_bytes() == before, "scrolled the host from the title bar"
+    print("touchpad and wheel scrolling over the video OK")
     host.copy(b"new host selection")
     assert client.paste() == b"new host selection", "remote copy did not reach client"
     print("remote copy OK")
@@ -156,6 +168,7 @@ try:
     client.click(640, 360)
     client.chord(29, 47)
     client.chord(30)
+    client.call("NotifyPointerAxis", "(ddu)", (0., 12., 4))
     assert host.paste() == b"host private", "pasted in view-only mode"
     assert (work/"input.log").read_bytes() == before, "input escaped view-only mode"
     client.chord(29, 56, 42, 44)
@@ -197,11 +210,12 @@ try:
     assert gui.wait(timeout=4) == 0
     print("clipboard and retry opt-outs OK")
 finally:
+    # dbus-run-session does not stop the compositor and the services it started.
     for job in reversed(jobs):
         if job.poll() is None:
-            job.terminate()
+            os.killpg(job.pid, signal.SIGTERM)
             try:
                 job.wait(timeout=3)
             except sp.TimeoutExpired:
-                job.kill()
+                os.killpg(job.pid, signal.SIGKILL)
                 job.wait()

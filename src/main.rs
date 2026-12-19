@@ -14,6 +14,7 @@ mod link;
 mod media;
 mod mutter;
 mod net;
+mod power;
 mod probe;
 mod proto;
 mod receiver;
@@ -56,6 +57,9 @@ enum Command {
         /// Allow paired clients to exchange text and PNG images
         #[arg(long)]
         clipboard: bool,
+        /// Leave automatic suspend enabled during remote sessions
+        #[arg(long)]
+        allow_sleep: bool,
         /// Address to listen on
         #[arg(long)]
         listen: Option<IpAddr>,
@@ -256,6 +260,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             mirror,
             allow_mirror,
             clipboard,
+            allow_sleep,
             listen,
             port,
             allow,
@@ -283,6 +288,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             }
             networks.extend(allow);
             let opts = server::ServeOptions {
+                keep_awake: !allow_sleep && cfg.get_parsed("server", "keep_awake")?.unwrap_or(true),
                 allow_mirror: allow_mirror
                     || cfg.get_parsed("server", "allow_mirror")?.unwrap_or(false),
                 mirror: mirror || cfg.get_parsed("server", "mirror")?.unwrap_or(false),

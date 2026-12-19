@@ -31,6 +31,9 @@ pub enum Event {
     MonitorRemove,
     MirrorStart,
     MirrorStop,
+    SleepInhibited,
+    SleepInhibitFailed,
+    SleepReleased,
     Disconnect,
 }
 

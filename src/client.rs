@@ -826,7 +826,15 @@ impl Client {
     /// Map directly into stream pixels. Ignore letterbox bars except
     /// while dragging a pressed button out of the picture.
     fn stream_point(&self, event: &gdk::Event) -> Option<(f64, f64, bool)> {
-        let (x, y) = event.position()?;
+        // GTK 4 scroll events carry no position. Ask the surface where the
+        // pointer that produced them is.
+        let (x, y) = event.position().or_else(|| {
+            let seat = event
+                .seat()
+                .or_else(|| WidgetExt::display(&self.window).default_seat())?;
+            let (x, y, _) = self.window.surface()?.device_position(&seat.pointer()?)?;
+            Some((x, y))
+        })?;
         let (tx, ty) = self.window.surface_transform();
         let p = self.window.compute_point(
             &self.picture,
