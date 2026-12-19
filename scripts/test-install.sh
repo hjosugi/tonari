@@ -67,7 +67,11 @@ if grep -Eq 'restart|enable' "$work/service.log"; then exit 1; fi
 echo bad > "$work/test.sha256"
 if ./update.sh >/dev/null 2>&1; then exit 1; fi
 [ "$pin" = "$("$bin" identity)" ]
+mkdir -p "$state"
+profile=$state/view-e14-7290.ini
+printf '[client]\nsize = auto\nlocal_cursor = false\n' > "$profile"
 "$bin" uninstall --keep-data
+[ -s "$profile" ]
 [ -s "$cfg/identity.pem" ]
 [ -s "$cfg/config" ]
 for file in "$unit" "$entry" "$bin"; do [ ! -e "$file" ]; done
@@ -75,9 +79,18 @@ grep -Fxq -- '--user disable --now tonari.service' "$work/service.log"
 sha256sum "$work/test.tar.gz" > "$work/test.sha256"
 ./install.sh client >/dev/null
 [ "$pin" = "$("$bin" identity)" ]
-mkdir -p "$state"
+[ -s "$profile" ]
+cp "$profile" "$state/view-other-9x.ini"
+ln -s "$profile" "$state/view-link-7291.ini"
+touch "$state/view-private-7292.ini"
 touch "$state/client-id" "$state/audit.jsonl" "$state/audit.jsonl.1" "$cfg/unrelated"
 "$bin" uninstall
+[ ! -e "$profile" ]
+[ -s "$state/view-other-9x.ini" ]
+[ -L "$state/view-link-7291.ini" ]
+[ -f "$state/view-private-7292.ini" ]
+rm -- "$state/view-other-9x.ini" "$state/view-link-7291.ini" "$state/view-private-7292.ini"
+./uninstall.sh
 for file in "$entry" "$bin" "$cfg/identity.pem" "$cfg/config" "$state"; do [ ! -e "$file" ]; done
 [ -e "$cfg/unrelated" ]
 ./uninstall.sh
