@@ -47,9 +47,9 @@ An idle desktop sends fewer frames.
 - **See the remote cursor.** Servers from 0.3.0 include the cursor in the
   video, including text and resize cursors. To see movement immediately,
   enable the local pointer too. Older servers use the local pointer.
-- **All keys go across**, including Super, Alt+Tab and other system shortcuts,
-  as physical key codes, so the server's keyboard layout and input method
-  apply.
+- **Click the video to send keys.** Physical key codes use the server's
+  keyboard layout and input method. Moving off the picture or switching
+  windows releases keys and restores local shortcuts. Click again to resume.
 - **Short pipeline.** GPU capture (DMA-BUF) → VA-API encode with no B-frames,
   one reference frame and a small buffer → RTP over UDP → VA-API decode →
   DMA-BUF straight into GTK and the compositor. No jitter buffer; a lost packet
@@ -224,14 +224,32 @@ monitor. Arrange it in the server's display settings like any other monitor.
 | Ctrl+Alt+Shift+S | show frame rate, bitrate and round trip time |
 | Super+Esc | GNOME: give system shortcuts back to the local desktop |
 
-The first time the window takes focus, GNOME asks whether tonari may inhibit
-system shortcuts; allow it to send Super and Alt+Tab across, or start with
+After a click in the video, GNOME may ask for permission to forward system
+shortcuts. Allow it to send Super and Alt+Tab across, or start with
 `--no-grab`. `tonari toggle` (or starting `tonari connect` again) shows or
 hides a running window, handy for a global shortcut.
 
+### Move to the adjacent PC
+
+Update both ends to 0.4.0 or later. Enable `allow_mirror = true` in the host's
+`[server]` section only if **all paired clients** may view and control the
+primary display. In Settings → 入力と共有, enable screen-edge switching and
+save the position. Grant input sharing through the local GNOME prompt.
+
+- With `tonari connect e14 --extend --edge auto`, tonari follows the host's
+  GNOME Displays layout when the primary and virtual monitors are its only
+  two logical displays and share an edge.
+- For a mirror or ambiguous layout, choose the other PC's position relative
+  to this PC, e.g. `tonari connect e14 --mirror --edge left`. Automatic mode
+  waits for a known layout.
+- Move through that edge to control the other PC with your mouse and keyboard.
+  A minimized viewer keeps video paused while you work. Move back toward this
+  PC or press **Ctrl+Alt+Shift+D** or **Super+Esc** to return.
+  Use `--no-edge` to disable switching for one session.
+
 ### Settings and clipboard
 
-Use **設定** (Settings) at the top left or move the pointer to the top center
+Use the gear button at the top left or move the pointer to the top center
 in fullscreen. Escape cancels changes.
 
 - Drag the window edges for a proportional fit. Changing the resolution or
@@ -270,6 +288,7 @@ under `[client]` or `[server]`:
 | `[client] windowed`, `grab_shortcuts`, `stats` | false, true, false | |
 | `[client] reconnect`, `local_cursor` | true, false | `--no-reconnect` disables retries, `--local-cursor` displays the local pointer |
 | `[client] clipboard`, `[server] clipboard` | false, false | both ends must opt in |
+| `[client] edge_switch`, `edge_position` | false, auto | switch at the screen edge (auto, left, right, top, bottom) |
 | `[client] mirror` | false | request a mirror on connect |
 | `[server] allow_mirror` | false | let paired clients request a mirror |
 | `[server] mirror` | false | always share the primary screen |

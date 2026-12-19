@@ -25,7 +25,7 @@ use crate::audit::{Audit, Event, Session};
 use crate::crypto::{Control, Opener, Sealer};
 use crate::inputmap::PressedSet;
 use crate::media::{self, Codec, SenderSettings};
-use crate::mutter::{Monitor, Primary};
+use crate::mutter::{Capture, Monitor, Primary};
 use crate::net::{self, Outbox};
 use crate::proto::{self, LineReader, Msg, Network};
 
@@ -49,6 +49,7 @@ pub struct ServeOptions {
 }
 
 struct Conn {
+    edge: bool,
     clipboard: Option<crate::clipboard::Host>,
     session: Option<Session>,
     inputs: u64,
@@ -81,6 +82,13 @@ struct Route {
     failed: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Video,
+    InputOnly,
+    Paused,
+}
+
 struct Display {
     mirror: bool,
     keys: PressedSet,
@@ -98,8 +106,9 @@ struct Display {
     enc: Option<gst::Element>,
     route: Arc<Mutex<Option<Route>>>,
     ready: bool,
-    paused: bool,
-    open: bool,
+    activity: Activity,
+    video_open: bool,
+    input_open: bool,
     last_keyframe: Option<Instant>,
     grace: Option<glib::SourceId>,
     conn: Option<u64>,
@@ -113,8 +122,8 @@ impl Display {
         self.apply();
     }
 
-    fn set_paused(&mut self, paused: bool) {
-        self.paused = paused;
+    fn set_activity(&mut self, activity: Activity) {
+        self.activity = activity;
         self.apply();
     }
 
@@ -122,17 +131,17 @@ impl Display {
         if !self.ready {
             return;
         }
-        let want_open = !self.paused
-            && self
-                .route
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|r| r.addr.is_some());
-        if want_open == self.open {
-            return;
-        }
-        if !want_open && let Some(vm) = &self.vm {
+        let connected = self
+            .route
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|r| r.addr.is_some());
+        let input = connected && self.activity != Activity::Paused;
+        if self.input_open
+            && !input
+            && let Some(vm) = &self.vm
+        {
             // During grace the virtual input devices stay alive. A lost key-up
             // must not leave a modifier down or let the compositor repeat it.
             for key in self.keys.release_all() {
@@ -142,7 +151,12 @@ impl Display {
                 vm.button(button, false);
             }
         }
-        self.open = want_open;
+        self.input_open = input;
+        let want_open = connected && self.activity == Activity::Video;
+        if want_open == self.video_open {
+            return;
+        }
+        self.video_open = want_open;
         self.hold.store(!want_open, Ordering::Relaxed);
         log::info!("video {}", if want_open { "flowing" } else { "held" });
         if want_open {
@@ -198,6 +212,7 @@ pub struct Server {
     displays: HashMap<String, Display>,
     next_id: u64,
     dispatching: Option<u64>,
+    layout_watch: Option<gio::SignalSubscription>,
     weak: Weak<RefCell<Server>>,
 }
 
@@ -235,6 +250,7 @@ impl Server {
                 displays: HashMap::new(),
                 next_id: 1,
                 dispatching: None,
+                layout_watch: None,
                 weak: weak.clone(),
             })
         });
@@ -259,6 +275,31 @@ impl Server {
             }
             glib::ControlFlow::Continue
         });
+        let w = Rc::downgrade(&server);
+        let bus = server.borrow().bus.clone();
+        let name = "org.gnome.Mutter.DisplayConfig";
+        server.borrow_mut().layout_watch = Some(bus.subscribe_to_signal(
+            Some(name),
+            Some(name),
+            Some("MonitorsChanged"),
+            Some("/org/gnome/Mutter/DisplayConfig"),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |_| {
+                if let Some(server) = w.upgrade() {
+                    let mut s = server.borrow_mut();
+                    let clients: Vec<_> = s
+                        .conns
+                        .iter()
+                        .filter(|(_, c)| c.sent_ready && c.edge)
+                        .map(|(&id, _)| id)
+                        .collect();
+                    for id in clients {
+                        s.send_layout(id);
+                    }
+                }
+            },
+        ));
         Ok(server)
     }
 
@@ -314,6 +355,7 @@ impl Server {
                 continue;
             };
             let conn = Conn {
+                edge: false,
                 clipboard: None,
                 session: None,
                 inputs: 0,
@@ -539,7 +581,7 @@ impl Server {
             .map(|(&id, _)| id)
             .collect();
         let mut failures = Vec::new();
-        for (cid, d) in self.displays.iter_mut().filter(|(_, d)| d.open) {
+        for (cid, d) in self.displays.iter_mut().filter(|(_, d)| d.video_open) {
             let mut route = d.route.lock().unwrap();
             let Some(r) = route.as_mut() else { continue };
             if r.failed {
@@ -592,6 +634,7 @@ impl Server {
         let (Some(cid), Some((w, h, hz))) = (conn.client_id.clone(), conn.mode) else {
             return;
         };
+        let edge = conn.edge;
         let Some(session) = conn.session.clone() else {
             return;
         };
@@ -615,6 +658,7 @@ impl Server {
         if let Some(d) = self.displays.get_mut(&cid) {
             if primary.is_none()
                 && !d.mirror
+                && d.vm.as_ref().and_then(Monitor::physical).is_some() == edge
                 && (d.width, d.height) == (w, h)
                 && (d.refresh - hz).abs() < 0.5
             {
@@ -624,7 +668,7 @@ impl Server {
                 }
                 d.session = session;
                 d.conn = Some(id);
-                d.paused = false;
+                d.activity = Activity::Video;
                 *d.route.lock().unwrap() = route;
                 d.apply();
                 self.maybe_ready(id);
@@ -645,12 +689,24 @@ impl Server {
         let generation = self.next();
         let (w1, w2) = (self.weak.clone(), self.weak.clone());
         let (k1, k2) = (cid.clone(), cid.clone());
+        let physical = if edge {
+            Primary::current(&self.bus).ok()
+        } else {
+            None
+        };
+        let capture = if let Some(p) = &primary {
+            Capture::Mirror(p)
+        } else if let Some(p) = &physical {
+            Capture::Extended(p)
+        } else {
+            Capture::Virtual
+        };
         let vm = Monitor::start(
             &self.bus,
             w,
             h,
             hz,
-            primary.as_ref(),
+            capture,
             move |node| {
                 let w = w1.clone();
                 let key = k1.clone();
@@ -701,9 +757,9 @@ impl Server {
                         enc: None,
                         route: Arc::new(Mutex::new(route)),
                         ready: false,
-
-                        paused: false,
-                        open: false,
+                        activity: Activity::Video,
+                        video_open: false,
+                        input_open: false,
                         last_keyframe: None,
                         grace: None,
                         conn: Some(id),
@@ -877,6 +933,7 @@ impl Server {
         conn.sent_ready = true;
         conn.send(&Msg::Ready {
             cursor: true,
+            input_only: d.mirror || d.vm.as_ref().and_then(Monitor::physical).is_some(),
             clipboard: self.opts.clipboard,
             codec: self.opts.codec.name.to_string(),
             mirror: d.mirror,
@@ -884,6 +941,29 @@ impl Server {
             h: d.height,
         });
         d.force_keyframe(true);
+        if conn.edge {
+            self.send_layout(id);
+        }
+    }
+
+    fn send_layout(&mut self, id: u64) {
+        let Some(d) = self.display_of(id) else {
+            return;
+        };
+        let Some(vm) = d.vm.as_ref() else {
+            return;
+        };
+        let Some(p) = vm.physical() else {
+            return;
+        };
+        let layout = Msg::Layout {
+            side: vm.layout(d.width, d.height),
+            width: p.width,
+            height: p.height,
+        };
+        if let Some(conn) = self.conns.get_mut(&id) {
+            conn.send(&layout);
+        }
     }
 
     // Messages
@@ -902,6 +982,7 @@ impl Server {
                 hz,
                 id: client_id,
                 mirror,
+                edge,
             } => {
                 let Some(conn) = self.conns.get_mut(&id) else {
                     return;
@@ -945,6 +1026,7 @@ impl Server {
                         let mode = primary.as_ref().map_or(mode, |p| p.fit(mode.0, mode.1));
                         // A different trusted device cannot claim this display by copying the id.
                         let cid = format!("{pin}/{client_id}");
+                        conn.edge = edge && self.opts.allow_mirror && primary.is_none();
                         conn.punch_key = Some(punch);
                         log::info!(
                             "client {} ({cid}) wants {}x{}@{:.2}",
@@ -995,23 +1077,34 @@ impl Server {
                     host.receive(chunk);
                 }
             }
+            Msg::InputOnly => {
+                self.clipboard_focus(id, false);
+                if let Some(d) = self.display_of(id)
+                    && (d.mirror || d.vm.as_ref().and_then(Monitor::physical).is_some())
+                {
+                    d.set_activity(Activity::InputOnly);
+                }
+            }
             Msg::Pause => {
                 self.clipboard_focus(id, false);
                 if let Some(d) = self.display_of(id) {
-                    d.set_paused(true);
+                    d.set_activity(Activity::Paused);
                 }
             }
             Msg::Resume => {
                 if let Some(d) = self.display_of(id) {
-                    d.set_paused(false);
+                    d.set_activity(Activity::Video);
                 }
             }
             input => {
                 let Some(d) = self.display_of(id) else { return };
-                let Some(vm) = d.vm.as_ref().filter(|_| d.open) else {
+                let Some(vm) = d.vm.as_ref().filter(|_| d.input_open) else {
                     return;
                 };
                 match input {
+                    Msg::PrimaryMotion { x, y } if vm.physical().is_some() => {
+                        vm.primary_motion(x, y)
+                    }
                     Msg::Motion { x, y }
                         if (0.0..f64::from(d.width)).contains(&x)
                             && (0.0..f64::from(d.height)).contains(&y) =>
@@ -1056,7 +1149,7 @@ impl Server {
         }
         let Some(path) = self
             .display_of(id)
-            .filter(|d| d.open)
+            .filter(|d| d.video_open)
             .and_then(|d| d.vm.as_ref())
             .map(|vm| vm.rd_path.clone())
         else {

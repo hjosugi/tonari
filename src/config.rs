@@ -76,6 +76,8 @@ impl Config {
                     "size"
                         | "mirror"
                         | "windowed"
+                        | "edge_switch"
+                        | "edge_position"
                         | "grab_shortcuts"
                         | "local_cursor"
                         | "reconnect"

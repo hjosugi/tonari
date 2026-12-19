@@ -21,6 +21,25 @@ pub const MAX_LINE: usize = 64 * 1024;
 /// session. Add it with `--allow 127.0.0.1` for local testing.
 pub const DEFAULT_ALLOWED: &[&str] = &["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+impl Side {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "t")]
 pub enum Msg {
@@ -36,11 +55,16 @@ pub enum Msg {
         #[serde(default)]
         id: String,
         #[serde(default)]
+        edge: bool,
+        #[serde(default)]
         mirror: bool,
     },
     /// Absolute pointer position in stream pixels.
     #[serde(rename = "m")]
     Motion { x: f64, y: f64 },
+    /// Position on the explicitly permitted physical monitor during extension.
+    #[serde(rename = "primary-motion")]
+    PrimaryMotion { x: f64, y: f64 },
     /// Pointer button, evdev code.
     #[serde(rename = "b")]
     Button { b: u32, p: bool },
@@ -57,6 +81,9 @@ pub enum Msg {
     Keyframe,
     #[serde(rename = "pause")]
     Pause,
+    /// Operate the physical display while the local viewer stays minimized.
+    #[serde(rename = "input-only")]
+    InputOnly,
     #[serde(rename = "resume")]
     Resume,
     #[serde(rename = "ping")]
@@ -83,7 +110,15 @@ pub enum Msg {
         #[serde(default)]
         cursor: bool,
         #[serde(default)]
+        input_only: bool,
+        #[serde(default)]
         mirror: bool,
+    },
+    #[serde(rename = "layout")]
+    Layout {
+        side: Option<Side>,
+        width: u32,
+        height: u32,
     },
     #[serde(rename = "clip-focus")]
     ClipboardFocus { active: bool },
@@ -158,7 +193,11 @@ impl LineReader {
 pub fn coalesce_motion(msgs: Vec<Msg>) -> Vec<Msg> {
     let mut out: Vec<Msg> = Vec::with_capacity(msgs.len());
     for msg in msgs {
-        if matches!(msg, Msg::Motion { .. }) && matches!(out.last(), Some(Msg::Motion { .. })) {
+        if matches!(
+            (&msg, out.last()),
+            (Msg::Motion { .. }, Some(Msg::Motion { .. }))
+                | (Msg::PrimaryMotion { .. }, Some(Msg::PrimaryMotion { .. }))
+        ) {
             *out.last_mut().unwrap() = msg;
         } else {
             out.push(msg);
@@ -292,6 +331,7 @@ mod tests {
                 h: 1080,
                 hz: 60.0,
                 id: "abc".into(),
+                edge: true,
                 mirror: true,
             },
             Msg::Motion { x: 1.5, y: 2.0 },
@@ -304,12 +344,14 @@ mod tests {
             },
             Msg::ScrollDiscrete { a: 0, n: -1 },
             Msg::Keyframe,
+            Msg::InputOnly,
             Msg::Pause,
             Msg::Bye,
             Msg::Ready {
                 codec: "h264".into(),
                 clipboard: true,
                 cursor: true,
+                input_only: true,
                 mirror: true,
                 w: 1920,
                 h: 1080,
@@ -368,6 +410,7 @@ mod tests {
                 h: 600,
                 hz: 60.0,
                 id: String::new(),
+                edge: false,
                 mirror: false
             }]
         );
@@ -379,6 +422,11 @@ mod tests {
         let b = Msg::Button { b: 272, p: true };
         let got = coalesce_motion(vec![m(1.0), m(2.0), b.clone(), m(3.0), m(4.0), m(5.0)]);
         assert_eq!(got, vec![m(2.0), b, m(5.0)]);
+        let p = |x| Msg::PrimaryMotion { x, y: 0.0 };
+        assert_eq!(
+            coalesce_motion(vec![m(1.), p(2.), p(3.), m(4.)]),
+            vec![m(1.), p(3.), m(4.)]
+        );
     }
 
     #[test]

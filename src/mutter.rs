@@ -4,6 +4,7 @@
 //! session to the D-Bus connection that created it, so the monitor goes away
 //! by itself if this process dies.
 
+use crate::proto::Side;
 use gtk4::gio;
 use gtk4::gio::prelude::*;
 use gtk4::glib::{self, Variant, VariantTy};
@@ -29,9 +30,9 @@ pub struct Primary {
 }
 
 impl Primary {
-    pub fn current(bus: &gio::DBusConnection) -> anyhow::Result<Self> {
+    fn state(bus: &gio::DBusConnection) -> Result<Variant, glib::Error> {
         const NAME: &str = "org.gnome.Mutter.DisplayConfig";
-        let state = call(
+        call(
             bus,
             NAME,
             "/org/gnome/Mutter/DisplayConfig",
@@ -39,7 +40,10 @@ impl Primary {
             "GetCurrentState",
             None,
             "(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})",
-        )?;
+        )
+    }
+    pub fn current(bus: &gio::DBusConnection) -> anyhow::Result<Self> {
+        let state = Self::state(bus)?;
         let logical = state
             .child_value(2)
             .iter()
@@ -92,10 +96,40 @@ impl Primary {
     }
 }
 
+pub enum Capture<'a> {
+    Virtual,
+    Mirror(&'a Primary),
+    Extended(&'a Primary),
+}
+
+fn adjacent(
+    (x, y, w, h): (i32, i32, i32, i32),
+    (u, v, s, t): (i32, i32, i32, i32),
+) -> Option<Side> {
+    if y < v + t && v < y + h {
+        if x + w == u {
+            return Some(Side::Left);
+        }
+        if u + s == x {
+            return Some(Side::Right);
+        }
+    }
+    if x < u + s && u < x + w {
+        if y + h == v {
+            return Some(Side::Top);
+        }
+        if v + t == y {
+            return Some(Side::Bottom);
+        }
+    }
+    None
+}
+
 pub struct Monitor {
     bus: gio::DBusConnection,
     pub(crate) rd_path: String,
     stream_path: String,
+    physical: Option<(String, Primary)>,
     pointer_scale: (f64, f64),
     subs: Vec<gio::SignalSubscription>,
     stopped: bool,
@@ -137,7 +171,7 @@ impl Monitor {
         width: u32,
         height: u32,
         refresh: f64,
-        primary: Option<&Primary>,
+        capture: Capture<'_>,
         on_node: impl Fn(u32) + 'static,
         on_closed: impl Fn() + 'static,
     ) -> Result<Monitor, glib::Error> {
@@ -178,7 +212,7 @@ impl Monitor {
 
         let props = glib::VariantDict::new(None);
         props.insert_value("cursor-mode", &CURSOR_EMBEDDED.to_variant());
-        let (method, args, pointer_scale) = if let Some(primary) = primary {
+        let (method, args, pointer_scale) = if let Capture::Mirror(primary) = capture {
             let scale = (
                 f64::from(primary.width) / f64::from(width),
                 f64::from(primary.height) / f64::from(height),
@@ -214,6 +248,30 @@ impl Monitor {
             "(o)",
         )?);
 
+        // Absolute pointer input needs a stream path. Only the virtual
+        // monitor has a PipeWire consumer and an encoder in extended mode.
+        let physical = if let Capture::Extended(primary) = capture {
+            let options = glib::VariantDict::new(None);
+            let args = Variant::tuple_from_iter([primary.connector.to_variant(), options.end()]);
+            match call(
+                bus,
+                SC_BUS,
+                &sc_path,
+                SC_SESSION,
+                "RecordMonitor",
+                Some(&args),
+                "(o)",
+            ) {
+                Ok(reply) => Some((object_path(&reply), primary.clone())),
+                Err(_) => {
+                    log::warn!("physical pointer target unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         // GDBus tracks the unique owner of each well-known Mutter name.
         let mut subs = Vec::new();
         subs.push(bus.subscribe_to_signal(
@@ -245,6 +303,7 @@ impl Monitor {
             bus: bus.clone(),
             rd_path,
             stream_path,
+            physical,
             pointer_scale,
             subs,
             stopped: false,
@@ -308,6 +367,55 @@ impl Monitor {
         );
     }
 
+    pub fn physical(&self) -> Option<&Primary> {
+        self.physical.as_ref().map(|(_, p)| p)
+    }
+
+    pub fn layout(&self, width: u32, height: u32) -> Option<Side> {
+        let primary = self.physical()?;
+        let monitors = Primary::state(&self.bus).ok()?.child_value(2);
+        if monitors.n_children() != 2 {
+            return None;
+        }
+        let (mut main, mut other) = (None, None);
+        for m in monitors.iter() {
+            let specs = m.child_value(5);
+            if specs.n_children() != 1 {
+                return None;
+            }
+            let scale = m.child_get::<f64>(2);
+            if !scale.is_finite() || scale < 0.25 {
+                return None;
+            }
+            let rect = |w: u32, h: u32| {
+                (
+                    m.child_get::<i32>(0),
+                    m.child_get::<i32>(1),
+                    (f64::from(w) / scale).round() as i32,
+                    (f64::from(h) / scale).round() as i32,
+                )
+            };
+            if specs.child_value(0).child_get::<String>(0) == primary.connector {
+                main = Some(rect(primary.width, primary.height));
+            } else {
+                other = Some(rect(width, height));
+            }
+        }
+        adjacent(main?, other?)
+    }
+
+    pub fn primary_motion(&self, x: f64, y: f64) {
+        if let Some((path, primary)) = &self.physical
+            && (0.0..f64::from(primary.width)).contains(&x)
+            && (0.0..f64::from(primary.height)).contains(&y)
+        {
+            self.notify(
+                "NotifyPointerMotionAbsolute",
+                (path.as_str(), x, y).to_variant(),
+            );
+        }
+    }
+
     pub fn motion(&self, x: f64, y: f64) {
         self.notify(
             "NotifyPointerMotionAbsolute",
@@ -345,7 +453,18 @@ impl Drop for Monitor {
 
 #[cfg(test)]
 mod tests {
-    use super::Primary;
+    use super::*;
+
+    #[test]
+    fn layout_uses_touching_edges() {
+        let local = (0, 0, 1280, 720);
+        assert_eq!(adjacent((-1920, -200, 1920, 1080), local), Some(Side::Left));
+        assert_eq!(adjacent((1280, 42, 1200, 700), local), Some(Side::Right));
+        assert_eq!(adjacent((0, -600, 900, 600), local), Some(Side::Top));
+        assert_eq!(adjacent((12, 720, 800, 600), local), Some(Side::Bottom));
+        assert_eq!(adjacent((1280, 720, 1200, 700), local), None);
+        assert_eq!(adjacent(local, local), None);
+    }
     #[test]
     fn mirror_preserves_aspect_ratio_and_never_upscales() {
         let primary = Primary {

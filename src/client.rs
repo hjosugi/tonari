@@ -1,9 +1,10 @@
 //! The window on the PC whose screen, keyboard and mouse are lent out.
 //!
 //! The window shows the remote virtual monitor, normally fullscreen. While it
-//! has focus every key, click and scroll goes to the remote machine, system
+//! has input focus, keys and clicks go to the remote machine, system
 //! shortcuts included. The server can composite the actual desktop cursor.
 //! Keep a local fallback for older servers and high-latency connections.
+mod edge;
 mod settings;
 
 use std::cell::RefCell;
@@ -26,6 +27,8 @@ use crate::receiver::{Receiver, ReceiverEvent};
 #[derive(Clone)]
 pub struct ConnectOptions {
     pub mirror: bool,
+    pub edge: bool,
+    pub side: Option<crate::proto::Side>,
     pub reconnect: bool,
     pub local_cursor: bool,
     pub clipboard: bool,
@@ -42,6 +45,15 @@ pub struct ConnectOptions {
 
 const CSS: &str = "
 window.tonari { background-color: #000000; }
+.tonari-bar { min-height: 32px; padding: 0 4px; }
+.tonari-bar > windowhandle > box { border-spacing: 4px; }
+.tonari-bar button, button.tonari-control {
+  padding: 2px;
+  min-height: 24px;
+  min-width: 24px;
+  margin: 0;
+}
+button.tonari-control image { -gtk-icon-size: 16px; }
 .tonari-status {
   color: #ffffff;
   background-color: rgba(0, 0, 0, 0.75);
@@ -88,6 +100,13 @@ struct Client {
     incoming: clipboard::Incoming,
     paste: Option<Paste>,
     grab_requested: bool,
+    video_focus: bool,
+    edge_task: Option<glib::JoinHandle<()>>,
+    on_peer: bool,
+    edge_ready: bool,
+    supports_input_only: bool,
+    layout: Option<edge::Target>,
+    edge_running: Option<(edge::Target, crate::proto::Side)>,
     quitting: bool,
     retry_delay: Duration,
     retry: Option<glib::SourceId>,
@@ -213,6 +232,7 @@ impl Client {
         window.add_css_class("tonari");
 
         let header = gtk4::HeaderBar::new();
+        header.add_css_class("tonari-bar");
         window.set_titlebar(Some(&header));
         let picture = gtk4::Picture::new();
         picture.set_cursor_from_name(Some("default"));
@@ -269,6 +289,13 @@ impl Client {
                 incoming: clipboard::Incoming::default(),
                 paste: None,
                 grab_requested: false,
+                video_focus: false,
+                edge_task: None,
+                on_peer: false,
+                edge_ready: false,
+                supports_input_only: false,
+                layout: None,
+                edge_running: None,
                 hidden: false,
                 quitting: false,
                 retry_delay: Duration::from_millis(500),
@@ -278,6 +305,17 @@ impl Client {
         });
 
         settings::controls(&client, &header, &overlay);
+        // GTK synthesizes widget crossings within a surface (including the
+        // title bar). A GDK LeaveNotify alone misses these and some blur cases.
+        let motion = gtk4::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&client);
+        motion.connect_leave(move |_| {
+            if let Some(c) = weak.upgrade() {
+                c.borrow_mut().leave_video();
+            }
+        });
+        offload.add_controller(motion);
         // Capture keys before GTK accelerators, but restrict pointer events to
         // the video, leaving the title bar and fullscreen controls local.
         for keyboard in [true, false] {
@@ -397,6 +435,7 @@ impl Client {
         )));
         let weak = c.weak.clone();
         let hello = Hello {
+            edge: c.opts.edge && !c.opts.mirror,
             mirror: c.opts.mirror,
             width: w,
             height: h,
@@ -447,6 +486,8 @@ impl Client {
     fn on_link(this: &Shared, ev: LinkEvent) {
         match ev {
             LinkEvent::Ready {
+                input_only,
+                mirror,
                 clipboard,
                 cursor,
                 codec,
@@ -511,6 +552,14 @@ impl Client {
                 c.cursor = cursor;
                 c.pointer = (-1., -1.);
                 c.clipboard = clipboard;
+                c.supports_input_only = input_only;
+                c.layout = mirror.then_some(edge::Target {
+                    side: None,
+                    width,
+                    height,
+                    mirror,
+                });
+                c.sync_edge();
                 c.focus_changed();
                 c.retry_delay = Duration::from_millis(500);
                 c.set_status(None);
@@ -520,6 +569,19 @@ impl Client {
                 log::info!("showing {}x{} {}", width, height, codec.name);
                 if c.hidden {
                     c.send(&Msg::Pause);
+                }
+            }
+            LinkEvent::Layout(side, width, height) => {
+                let mut c = this.borrow_mut();
+                if c.receiver.is_some() && !c.opts.mirror && c.opts.edge {
+                    c.layout = ((64..=16384).contains(&width) && (64..=16384).contains(&height))
+                        .then_some(edge::Target {
+                            side,
+                            width,
+                            height,
+                            mirror: false,
+                        });
+                    c.sync_edge();
                 }
             }
             LinkEvent::Clipboard(chunk) => {
@@ -548,6 +610,8 @@ impl Client {
                     c.receiver = None;
                     c.clipboard = false;
                     c.cursor = false;
+                    c.layout = None;
+                    c.sync_edge();
                     c.focus_changed();
                     c.picture.set_paintable(None::<&gdk::Paintable>);
                     // The server lost everything we held down along with us.
@@ -602,20 +666,31 @@ impl Client {
         }
     }
 
+    fn leave_video(&mut self) {
+        if self.on_peer {
+            return;
+        }
+        self.video_focus = false;
+        self.focus_changed();
+    }
+
     fn focus_changed(&mut self) {
         let active =
             self.window.is_active() && !self.hidden && !self.quitting && self.receiver.is_some();
         if !active {
+            self.video_focus = false;
+        }
+        if !self.video_focus && !self.on_peer {
             self.release_remote();
             self.set_cursor_hidden(false);
         }
-        let sharing = active && self.opts.clipboard && self.clipboard;
+        let sharing = active && self.opts.clipboard && self.clipboard && !self.on_peer;
         if sharing != self.sharing {
             self.sharing = sharing;
             self.incoming = clipboard::Incoming::default();
             self.send(&Msg::ClipboardFocus { active: sharing });
         }
-        let grab = active && self.opts.grab_shortcuts;
+        let grab = active && self.video_focus && self.opts.grab_shortcuts && !self.on_peer;
         if grab == self.grab_requested {
             return;
         }
@@ -640,7 +715,11 @@ impl Client {
         self.hidden = hidden;
         if hidden {
             self.focus_changed();
-            self.send(&Msg::Pause);
+            if !self.on_peer {
+                self.send(&Msg::Pause);
+            } else if self.supports_input_only {
+                self.send(&Msg::InputOnly);
+            }
         } else {
             self.send(&Msg::Resume);
             self.focus_changed();
@@ -705,6 +784,9 @@ impl Client {
     fn on_input(&mut self, event: &gdk::Event) -> (glib::Propagation, Option<Hotkey>) {
         use gdk::EventType as T;
         use glib::Propagation::{Proceed, Stop};
+        if self.on_peer {
+            return (Stop, None);
+        }
         let ready = self.receiver.is_some() && !self.hidden && !self.quitting;
         match event.event_type() {
             T::KeyPress | T::KeyRelease => {
@@ -728,7 +810,7 @@ impl Client {
                         return (Stop, Some(h));
                     }
                 }
-                if !ready {
+                if !ready || !self.video_focus || !self.window.is_active() {
                     return (Proceed, None);
                 }
                 let mods = k.modifier_state();
@@ -766,7 +848,7 @@ impl Client {
                 (Stop, None)
             }
             T::LeaveNotify => {
-                self.set_cursor_hidden(false);
+                self.leave_video();
                 (Proceed, None)
             }
             T::MotionNotify => {
@@ -776,10 +858,14 @@ impl Client {
                 let Some((x, y, inside)) = self.stream_point(event) else {
                     return (Proceed, None);
                 };
-                self.set_cursor_hidden(inside);
                 if !inside && self.buttons.is_empty() {
+                    self.leave_video();
                     return (Proceed, None);
                 }
+                if !self.window.is_active() {
+                    return (Proceed, None);
+                }
+                self.set_cursor_hidden(inside);
                 if (x, y) != self.pointer {
                     self.pointer = (x, y);
                     self.send(&Msg::Motion { x, y });
@@ -801,8 +887,12 @@ impl Client {
                         return (Proceed, None);
                     };
                     if !inside {
+                        self.leave_video();
                         return (Proceed, None);
                     }
+                    self.video_focus = true;
+                    self.focus_changed();
+                    self.set_cursor_hidden(true);
                     self.pointer = (x, y);
                     self.send(&Msg::Motion { x, y });
                     if self.buttons.press(code) {
@@ -823,7 +913,7 @@ impl Client {
                 let Some(s) = event.downcast_ref::<gdk::ScrollEvent>() else {
                     return (Proceed, None);
                 };
-                if !self.stream_point(event).is_some_and(|p| p.2) {
+                if !self.window.is_active() || !self.stream_point(event).is_some_and(|p| p.2) {
                     return (Proceed, None);
                 }
                 let (dx, dy) = s.deltas();
@@ -917,6 +1007,7 @@ impl Client {
         let (link, retry) = {
             let mut c = this.borrow_mut();
             c.quitting = true;
+            c.sync_edge();
             c.focus_changed();
             (c.link.take(), c.retry.take())
         };

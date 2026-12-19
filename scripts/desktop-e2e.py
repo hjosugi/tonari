@@ -73,6 +73,18 @@ class Desktop:
                 time.sleep(0.035)
         time.sleep(.35)
 
+    def move(self, x, y):
+        self.call("NotifyPointerMotionRelative", "(dd)", (-3000., -3000.))
+        time.sleep(.05)
+        self.call("NotifyPointerMotionRelative", "(dd)", (float(x), float(y)))
+        time.sleep(.12)
+
+    def click(self, x, y):
+        self.move(x, y)
+        for state in (True, False):
+            self.call("NotifyPointerButton", "(ib)", (272, state))
+            time.sleep(.08)
+
     def copy(self, data, mime="text/plain;charset=utf-8"):
         source = work / (self.role+".data")
         source.write_bytes(data)
@@ -97,10 +109,11 @@ try:
     outbound = "hello from client\n日本語".encode() * 2000
     client.copy(outbound)
     args_client = [binary, "-vv", "connect", "127.0.0.1", "--mirror", "--port", port,
-                   "--clipboard", "--no-grab", "--windowed"]
+                   "--clipboard", "--windowed"]
     gui = launch(args_client, client.env, "gui.log")
     wait_for(lambda: "display caps:" in (work/"gui.log").read_text())
     assert host.paste() == b"before sharing", "forwarded before paste"
+    client.click(640, 360)
     client.chord(29, 42, 47)
     assert "key Control_L\nkey Shift_L\nkey V" in (work/"input.log").read_text()
     assert host.paste() == outbound, "local paste did not reach the host"
@@ -110,14 +123,26 @@ try:
     print("remote copy OK")
     png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8jkAAAAASUVORK5CYII=")
     client.copy(png, "image/png")
+    client.click(640, 360)
     client.chord(29, 47)
     assert host.paste("image/png") == png
     host.copy(b"changed")
     host.copy(png, "image/png")
     assert client.paste("image/png") == png
     print("PNG OK in both directions")
+    client.click(640, 360)
+    client.chord(29, 48)
+    client.move(640, 14)  # title bar
+    client.chord(29, 46)
+    client.move(640, 360)  # hover is not consent to capture keys
+    client.chord(29, 32)
+    keys = (work/"input.log").read_text().splitlines()
+    assert "key b" in keys and "key c" not in keys and "key d" not in keys, keys
+    print("keyboard capture ends on leaving video")
+    client.click(640, 360)
     client.chord(29, 56, 42, 51)
     client.chord(1)
+    client.click(640, 360)
     client.chord(29, 30)
     assert "key a" in (work/"input.log").read_text()
     assert "key Escape" not in (work/"input.log").read_text()

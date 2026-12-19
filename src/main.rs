@@ -116,6 +116,12 @@ enum Command {
         /// Keep the local pointer visible over the video
         #[arg(long)]
         local_cursor: bool,
+        /// Switch input at the chosen screen edge, or use the host display layout
+        #[arg(long, default_missing_value="auto", num_args=0..=1, conflicts_with="no_edge")]
+        edge: Option<String>,
+        /// Disable screen-edge switching for this session
+        #[arg(long)]
+        no_edge: bool,
         /// Request an extended monitor even when configured for mirror
         #[arg(long, conflicts_with = "mirror")]
         extend: bool,
@@ -312,6 +318,8 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             no_clipboard,
             no_reconnect,
             local_cursor,
+            edge,
+            no_edge,
             extend,
             stats,
         } => {
@@ -330,7 +338,24 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                     .transpose()
                     .map_err(|e| anyhow::anyhow!(e))?,
             };
+            let position = edge
+                .as_deref()
+                .or_else(|| cfg.get("client", "edge_position"))
+                .unwrap_or("auto");
+            let side = if position == "auto" {
+                None
+            } else {
+                Some(
+                    <proto::Side as clap::ValueEnum>::from_str(position, false).map_err(|_| {
+                        anyhow::anyhow!("edge position must be auto, left, right, top or bottom")
+                    })?,
+                )
+            };
             let opts = client::ConnectOptions {
+                side,
+                edge: !no_edge
+                    && (edge.is_some()
+                        || cfg.get_parsed("client", "edge_switch")?.unwrap_or(false)),
                 mirror: !extend && (mirror || cfg.get_parsed("client", "mirror")?.unwrap_or(false)),
                 clipboard: !no_clipboard
                     && (clipboard || cfg.get_parsed("client", "clipboard")?.unwrap_or(false)),

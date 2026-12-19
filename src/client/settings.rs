@@ -5,7 +5,9 @@ use gtk4::{gdk, gio, glib, prelude::*};
 
 pub(super) fn controls(this: &Shared, bar: &gtk4::HeaderBar, overlay: &gtk4::Overlay) {
     let button = || {
-        let b = gtk4::Button::with_label("設定");
+        let b = gtk4::Button::from_icon_name("emblem-system-symbolic");
+        b.add_css_class("tonari-control");
+        b.update_property(&[gtk4::accessible::Property::Label("設定")]);
         b.set_tooltip_text(Some("画面・入力・再接続・終了  (Ctrl+Alt+Shift+,)"));
         let weak = this.borrow().weak.clone();
         b.connect_clicked(move |_| {
@@ -17,6 +19,8 @@ pub(super) fn controls(this: &Shared, bar: &gtk4::HeaderBar, overlay: &gtk4::Ove
     };
     bar.pack_start(&button());
     let full = gtk4::Button::from_icon_name("view-fullscreen-symbolic");
+    full.add_css_class("tonari-control");
+    full.update_property(&[gtk4::accessible::Property::Label("全画面")]);
     full.set_tooltip_text(Some("全画面  (Ctrl+Alt+Shift+X)"));
     let weak = this.borrow().weak.clone();
     full.connect_clicked(move |_| {
@@ -38,7 +42,7 @@ pub(super) fn controls(this: &Shared, bar: &gtk4::HeaderBar, overlay: &gtk4::Ove
     let b = floating.clone();
     motion.connect_motion(move |_, x, y| {
         if let Some(w) = surface.upgrade() {
-            let near = (x - f64::from(w.width()) / 2.).abs() < 90.;
+            let near = (x - f64::from(w.width()) / 2.).abs() < 40.;
             b.set_visible(
                 w.is_fullscreen()
                     && near
@@ -57,8 +61,10 @@ fn save(opts: &super::ConnectOptions) -> anyhow::Result<()> {
         .size
         .map_or_else(|| "auto".into(), |(w, h)| format!("{w}x{h}"));
     let text = format!(
-        "[client]\nsize = {size}\nmirror = {}\nwindowed = {}\ngrab_shortcuts = {}\nlocal_cursor = {}\nclipboard = {}\nreconnect = {}\nstats = {}\n",
+        "[client]\nsize = {size}\nmirror = {}\nedge_switch = {}\nedge_position = {}\nwindowed = {}\ngrab_shortcuts = {}\nlocal_cursor = {}\nclipboard = {}\nreconnect = {}\nstats = {}\n",
         opts.mirror,
+        opts.edge,
+        opts.side.map_or("auto", |s| s.name()),
         opts.windowed,
         opts.grab_shortcuts,
         opts.local_cursor,
@@ -78,6 +84,7 @@ fn save(opts: &super::ConnectOptions) -> anyhow::Result<()> {
 }
 
 pub(super) fn show(this: &Shared) {
+    this.borrow_mut().leave_video();
     let c = this.borrow();
     let parent = c.window.clone();
     let opts = c.opts.clone();
@@ -190,18 +197,43 @@ pub(super) fn show(this: &Shared) {
     let full = check("全画面で表示", parent.is_fullscreen());
     let stats = check("フレームレートと通信状況を表示", c.stats.is_visible());
     heading("入力と共有");
+    let edge = check("画面端から接続先の本体へ移動", opts.edge);
+    let sides = [
+        None,
+        Some(proto::Side::Left),
+        Some(proto::Side::Right),
+        Some(proto::Side::Top),
+        Some(proto::Side::Bottom),
+    ];
+    let side = gtk4::DropDown::from_strings(&[
+        "自動（接続先のディスプレイ設定）",
+        "この PC の左",
+        "この PC の右",
+        "この PC の上",
+        "この PC の下",
+    ]);
+    side.set_selected(sides.iter().position(|s| *s == opts.side).unwrap_or(0) as u32);
+    side.set_sensitive(opts.edge);
+    let side_toggle = side.clone();
+    edge.connect_toggled(move |b| side_toggle.set_sensitive(b.is_active()));
+    list.append(&side);
+    let status = if c.edge_ready {
+        "有効です。反対の端か Ctrl+Alt+Shift+D で戻ります。"
+    } else if connected && opts.edge && c.layout.is_none() {
+        "接続先の更新と allow_mirror の許可が必要です。"
+    } else if opts.edge && opts.side.is_none() && c.layout.is_some_and(|t| t.side.is_none()) {
+        "配置を判定できません。接続先の位置を選んでください。"
+    } else {
+        "ミラー時は位置を指定してください。切り替えには GNOME の入力共有許可が必要です。"
+    };
+    label(status, "tonari-hint");
     let cursor = check("手元のカーソルも表示", opts.local_cursor);
-    let grab = check("システムショートカットを転送", opts.grab_shortcuts);
-    let inhibited = parent
-        .surface()
-        .and_then(|s| s.downcast::<gdk::Toplevel>().ok())
-        .is_some_and(|t| t.is_shortcuts_inhibited());
+    let grab = check(
+        "映像をクリックしてショートカットを転送",
+        opts.grab_shortcuts,
+    );
     label(
-        if inhibited {
-            "Alt+Tab や Super も転送中です。"
-        } else {
-            "Alt+Tab や Super の転送には手元のデスクトップの許可が必要です。"
-        },
+        "映像の外では手元に戻ります。Alt+Tab や Super の転送には GNOME の許可が必要です。",
         "tonari-hint",
     );
     let clipboard = check("クリップボードを共有", opts.clipboard);
@@ -245,6 +277,8 @@ pub(super) fn show(this: &Shared) {
             }
         };
         next.mirror = mirror.is_active();
+        next.edge = edge.is_active();
+        next.side = sides[side.selected() as usize];
         next.windowed = !full.is_active();
         next.stats = stats.is_active();
         next.reconnect = reconnect.is_active();
@@ -264,7 +298,9 @@ pub(super) fn show(this: &Shared) {
         if save(&next).is_err() {
             return fail("設定を保存できません。保存先の権限を確認してください。");
         }
-        let restart = next.size != opts.size || next.mirror != opts.mirror;
+        let restart = next.size != opts.size
+            || next.mirror != opts.mirror
+            || (!next.mirror && next.edge != opts.edge);
         let (w, h, hz, _) = local_mode(&next);
         {
             let mut c = this.borrow_mut();
@@ -288,7 +324,9 @@ pub(super) fn show(this: &Shared) {
         if restart {
             Client::restart(&this);
         } else {
-            this.borrow_mut().focus_changed();
+            let mut c = this.borrow_mut();
+            c.sync_edge();
+            c.focus_changed();
         }
     });
     let esc = gtk4::EventControllerKey::new();

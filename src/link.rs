@@ -24,6 +24,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 pub enum LinkEvent {
     /// Video is about to flow to `udp`.
     Ready {
+        mirror: bool,
+        input_only: bool,
         clipboard: bool,
         cursor: bool,
         codec: String,
@@ -32,6 +34,7 @@ pub enum LinkEvent {
         udp: UdpSocket,
         video: Opener,
     },
+    Layout(Option<proto::Side>, u32, u32),
     Clipboard(crate::clipboard::Chunk),
     ClipboardUnavailable,
     /// The server reported a problem.
@@ -41,6 +44,7 @@ pub enum LinkEvent {
 }
 
 pub struct Hello {
+    pub edge: bool,
     pub mirror: bool,
     pub width: u32,
     pub height: u32,
@@ -289,6 +293,7 @@ impl Link {
                     Msg::Hello {
                         v: proto::PROTOCOL_VERSION,
                         mirror: i.hello.mirror,
+                        edge: i.hello.edge,
                         w: i.hello.width,
                         h: i.hello.height,
                         hz: i.hello.refresh,
@@ -303,6 +308,7 @@ impl Link {
                 self.set_punch_interval(PUNCH_FAST);
             }
             Msg::Ready {
+                input_only,
                 clipboard,
                 cursor,
                 codec,
@@ -330,6 +336,8 @@ impl Link {
                 self.set_punch_interval(PUNCH_SLOW);
                 match udp {
                     Ok(udp) => events.push(LinkEvent::Ready {
+                        input_only,
+                        mirror,
                         clipboard,
                         cursor,
                         codec,
@@ -343,6 +351,13 @@ impl Link {
                         return;
                     }
                 }
+            }
+            Msg::Layout {
+                side,
+                width,
+                height,
+            } if self.is_ready() && self.inner.borrow().hello.edge => {
+                events.push(LinkEvent::Layout(side, width, height));
             }
             Msg::Clipboard { chunk } if self.is_ready() => events.push(LinkEvent::Clipboard(chunk)),
             Msg::ClipboardFocus { active: false } if self.is_ready() => {
