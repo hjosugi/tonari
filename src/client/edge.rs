@@ -9,6 +9,7 @@ use ashpd::desktop::input_capture::{
 };
 use futures_util::{FutureExt, StreamExt, select_biased};
 use gtk4::glib;
+use gtk4::prelude::GtkWindowExt;
 use reis::{
     ei,
     event::{DeviceCapability as Cap, EiEvent as Event},
@@ -25,12 +26,23 @@ pub(super) struct Target {
     pub mirror: bool,
 }
 
+/// A fullscreen mirror already maps this whole screen onto the peer's, so
+/// crossing its edge would only throw the pointer to the opposite side. An
+/// extended monitor continues onto the peer's own screen there.
+fn switchable(target: Target, fullscreen: bool) -> bool {
+    !(target.mirror && fullscreen)
+}
+
 impl Client {
     pub(super) fn sync_edge(&mut self) {
         let wanted = self
             .layout
-            .filter(|_| {
-                self.opts.edge && !self.opts.view_only && !self.quitting && self.receiver.is_some()
+            .filter(|target| {
+                self.opts.edge
+                    && !self.opts.view_only
+                    && !self.quitting
+                    && self.receiver.is_some()
+                    && switchable(*target, self.window.is_fullscreen())
             })
             .and_then(|target| {
                 self.opts
@@ -436,6 +448,19 @@ mod tests {
             active: false,
         }
     }
+    #[test]
+    fn fullscreen_mirror_keeps_the_pointer_in_its_window() {
+        let target = |mirror| Target {
+            side: None,
+            width: 1920,
+            height: 1080,
+            mirror,
+        };
+        assert!(!switchable(target(true), true));
+        assert!(switchable(target(true), false));
+        assert!(switchable(target(false), true));
+    }
+
     #[test]
     fn leaving_a_screen_and_returning_preserves_height() {
         let mut s = start(Side::Left);

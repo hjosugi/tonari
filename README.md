@@ -247,6 +247,9 @@ save the position. Grant input sharing through the local GNOME prompt.
   A minimized viewer keeps video paused while you work. Move back toward this
   PC or press **Ctrl+Alt+Shift+D** or **Super+Esc** to return.
   Use `--no-edge` to disable switching for one session.
+- A fullscreen mirror keeps the pointer in its window, because the picture
+  already covers this screen. Edge switching resumes when the mirror is shown
+  in a window or minimized. An extended monitor switches in fullscreen too.
 - Starting with 0.4.1 the first and last 48 logical pixels of the edge
   (at most a quarter of its length each) stay local for GNOME hot corners
   and window buttons. Uncheck **画面の隅では切り替えない** to use the entire edge.

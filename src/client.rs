@@ -414,6 +414,18 @@ impl Client {
         }
         {
             let weak = Rc::downgrade(&client);
+            window.connect_fullscreened_notify(move |_| {
+                let weak = weak.clone();
+                // GTK may notify from inside the call that changes the window.
+                glib::idle_add_local_once(move || {
+                    if let Some(c) = weak.upgrade() {
+                        c.borrow_mut().sync_edge();
+                    }
+                });
+            });
+        }
+        {
+            let weak = Rc::downgrade(&client);
             window.connect_realize(move |w| {
                 let Some(toplevel) = w.surface().and_then(|s| s.downcast::<gdk::Toplevel>().ok())
                 else {
