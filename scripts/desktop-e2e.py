@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Two disposable GNOME desktops. Requires Mutter, PyGObject and wl-clipboard."""
+import base64
+import os
+import subprocess as sp
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from gi.repository import Gio, GLib
+
+binary = Path(sys.argv[1] if len(sys.argv) > 1 else
+              Path(os.getenv("CARGO_TARGET_DIR", "target")) / "release/tonari").resolve()
+work = Path(tempfile.mkdtemp(prefix="tonari-desktop-"))
+print("work dir", work, flush=True)
+port = "7392"
+jobs = []
+rd = "org.gnome.Mutter.RemoteDesktop"
+
+
+def launch(args, env, name, **kw):
+    with (work / name).open("ab") as log:
+        job = sp.Popen(args, env=env, stderr=log, stdout=kw.pop("stdout", log), **kw)
+    jobs.append(job)
+    return job
+
+
+def wait_for(check):
+    for _ in range(100):
+        if check():
+            return
+        time.sleep(0.1)
+    raise AssertionError("timeout waiting for test condition")
+
+
+class Desktop:
+    def __init__(self, role):
+        self.role = role
+        self.env = dict(os.environ, WAYLAND_DISPLAY=f"tonari-{os.getpid()}-{role}",
+                        GTK_A11Y="none", GDK_BACKEND="wayland", GSETTINGS_BACKEND="memory", XDG_STATE_HOME=str(work/role),
+                        XDG_CONFIG_HOME=str(work/role))
+        for name in ["DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "WAYLAND_SOCKET"]:
+            self.env.pop(name, None)
+        m = launch(["dbus-run-session", "--", "sh", "-c",
+                    'echo "$DBUS_SESSION_BUS_ADDRESS"; exec mutter --headless --wayland '
+                    '--no-x11 --virtual-monitor 1280x720 --wayland-display="$WAYLAND_DISPLAY"'],
+                   self.env, role+".log", stdout=sp.PIPE)
+        address = m.stdout.readline().decode().strip()
+        assert address and address != os.getenv("DBUS_SESSION_BUS_ADDRESS")
+        self.env["DBUS_SESSION_BUS_ADDRESS"] = address
+        flags = Gio.DBusConnectionFlags
+        self.bus = Gio.DBusConnection.new_for_address_sync(
+            address, flags.AUTHENTICATION_CLIENT | flags.MESSAGE_BUS_CONNECTION, None, None)
+        wait_for(lambda: self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                  "org.freedesktop.DBus", "NameHasOwner", GLib.Variant("(s)", (rd,)),
+                  None, 0, 1000, None).unpack()[0])
+        self.path = self.bus.call_sync(rd, "/org/gnome/Mutter/RemoteDesktop", rd,
+                                       "CreateSession", None, None, 0, 3000, None).unpack()[0]
+        self.call("Start")
+        self.call("NotifyPointerMotionRelative", "(dd)", (0., 0.))
+        self.chord(0)
+        self.pin = sp.check_output([binary, "identity"], env=self.env, text=True).strip()
+
+    def call(self, method, sig=None, params=()):
+        args = GLib.Variant(sig, params) if sig else None
+        self.bus.call_sync(rd, self.path, rd+".Session", method, args, None, 0, 3000, None)
+
+    def chord(self, *keys):
+        for pressed, codes in [(True, keys), (False, reversed(keys))]:
+            for key in codes:
+                self.call("NotifyKeyboardKeycode", "(ub)", (key, pressed))
+                time.sleep(0.035)
+        time.sleep(.35)
+
+    def copy(self, data, mime="text/plain;charset=utf-8"):
+        source = work / (self.role+".data")
+        source.write_bytes(data)
+        with source.open("rb") as f:
+            launch(["wl-copy", "--foreground", "--type", mime], self.env, "copy.log", stdin=f)
+        time.sleep(.5)
+
+    def paste(self, mime="text/plain;charset=utf-8"):
+        return sp.check_output(["wl-paste", "-n", "--type", mime], env=self.env, timeout=4)
+
+
+try:
+    host, client = Desktop("host"), Desktop("client")
+    (work/"host/tonari/config").write_text(f"[server]\nclients = {client.pin}\n")
+    (work/"client/tonari/config").write_text(f"[peers]\n127.0.0.1 = {host.pin}\n")
+    args = [binary, "-vv", "serve", "--mirror", "--clipboard", "--listen", "127.0.0.1",
+            "--port", port, "--allow", "127.0.0.1"]
+    server = launch(args, host.env, "server.log")
+    launch([binary.parent/"examples/input-logger", work/"input.log"], host.env, "logger.log")
+    wait_for(lambda: (work/"input.log").exists())
+    host.copy(b"before sharing")
+    outbound = "hello from client\n日本語".encode() * 2000
+    client.copy(outbound)
+    args_client = [binary, "-vv", "connect", "127.0.0.1", "--mirror", "--port", port,
+                   "--clipboard", "--no-grab", "--windowed"]
+    gui = launch(args_client, client.env, "gui.log")
+    wait_for(lambda: "display caps:" in (work/"gui.log").read_text())
+    assert host.paste() == b"before sharing", "forwarded before paste"
+    client.chord(29, 42, 47)
+    assert "key Control_L\nkey Shift_L\nkey V" in (work/"input.log").read_text()
+    assert host.paste() == outbound, "local paste did not reach the host"
+    print("Ctrl+Shift+V and multiblock text OK")
+    host.copy(b"new host selection")
+    assert client.paste() == b"new host selection", "remote copy did not reach client"
+    print("remote copy OK")
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8jkAAAAASUVORK5CYII=")
+    client.copy(png, "image/png")
+    client.chord(29, 47)
+    assert host.paste("image/png") == png
+    host.copy(b"changed")
+    host.copy(png, "image/png")
+    assert client.paste("image/png") == png
+    print("PNG OK in both directions")
+    client.chord(29, 56, 42, 51)
+    client.chord(1)
+    client.chord(29, 30)
+    assert "key a" in (work/"input.log").read_text()
+    assert "key Escape" not in (work/"input.log").read_text()
+    assert "key comma" not in (work/"input.log").read_text()
+    print("settings shortcut and Escape stay local")
+    server.terminate()
+    server.wait(timeout=6)
+    server = launch(args, host.env, "server.log")
+    wait_for(lambda: (work/"gui.log").read_text().count("display caps:") >= 2)
+    client.chord(29, 56, 42, 16)
+    assert gui.wait(timeout=4) == 0
+    for log in ["gui.log", "server.log"]:
+        assert "new host selection" not in (work/log).read_text()
+    print("automatic reconnect and exit OK")
+    off = [arg for arg in args_client if arg != "--clipboard"]
+    gui = launch([*off, "--no-reconnect"], client.env, "off.log")
+    wait_for(lambda: "display caps:" in (work/"off.log").read_text())
+    host.copy(b"disabled")
+    assert client.paste("image/png") == png, "clipboard sent when disabled"
+    server.terminate()
+    server.wait(timeout=6)
+    time.sleep(1.5)
+    assert (work/"off.log").read_text().count("link closed:") == 1
+    client.chord(29, 56, 42, 16)
+    assert gui.wait(timeout=4) == 0
+    print("clipboard and retry opt-outs OK")
+finally:
+    for job in reversed(jobs):
+        if job.poll() is None:
+            job.terminate()
+            try:
+                job.wait(timeout=3)
+            except sp.TimeoutExpired:
+                job.kill()
+                job.wait()

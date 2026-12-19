@@ -8,15 +8,15 @@ use gtk4::gio;
 use gtk4::gio::prelude::*;
 use gtk4::glib::{self, Variant, VariantTy};
 
-const RD_BUS: &str = "org.gnome.Mutter.RemoteDesktop";
+pub(crate) const RD_BUS: &str = "org.gnome.Mutter.RemoteDesktop";
 const RD_PATH: &str = "/org/gnome/Mutter/RemoteDesktop";
-const RD_SESSION: &str = "org.gnome.Mutter.RemoteDesktop.Session";
+pub(crate) const RD_SESSION: &str = "org.gnome.Mutter.RemoteDesktop.Session";
 const SC_BUS: &str = "org.gnome.Mutter.ScreenCast";
 const SC_PATH: &str = "/org/gnome/Mutter/ScreenCast";
 const SC_SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
 const SC_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";
 
-pub const CURSOR_HIDDEN: u32 = 0;
+const CURSOR_EMBEDDED: u32 = 1;
 
 /// The source geometry is in stream pixels. Mutter applies the desktop
 /// scale and monitor origin to absolute input after we undo any downscaling.
@@ -94,7 +94,7 @@ impl Primary {
 
 pub struct Monitor {
     bus: gio::DBusConnection,
-    rd_path: String,
+    pub(crate) rd_path: String,
     stream_path: String,
     pointer_scale: (f64, f64),
     subs: Vec<gio::SignalSubscription>,
@@ -177,7 +177,7 @@ impl Monitor {
         )?);
 
         let props = glib::VariantDict::new(None);
-        props.insert_value("cursor-mode", &CURSOR_HIDDEN.to_variant());
+        props.insert_value("cursor-mode", &CURSOR_EMBEDDED.to_variant());
         let (method, args, pointer_scale) = if let Some(primary) = primary {
             let scale = (
                 f64::from(primary.width) / f64::from(width),

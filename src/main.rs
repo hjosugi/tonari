@@ -3,6 +3,7 @@
 
 mod audit;
 mod client;
+mod clipboard;
 mod config;
 mod crypto;
 mod doctor;
@@ -51,6 +52,9 @@ enum Command {
         /// Allow paired clients to choose --mirror instead of an extra monitor
         #[arg(long)]
         allow_mirror: bool,
+        /// Allow paired clients to exchange text and PNG images
+        #[arg(long)]
+        clipboard: bool,
         /// Address to listen on
         #[arg(long)]
         listen: Option<IpAddr>,
@@ -100,6 +104,21 @@ enum Command {
         /// Let the local desktop keep Super, Alt+Tab and other system shortcuts
         #[arg(long)]
         no_grab: bool,
+        /// Share clipboard with a server that permits it
+        #[arg(long, conflicts_with = "no_clipboard")]
+        clipboard: bool,
+        /// Turn off clipboard exchange even if configured
+        #[arg(long)]
+        no_clipboard: bool,
+        /// Wait for a manual reconnect after a network failure
+        #[arg(long)]
+        no_reconnect: bool,
+        /// Keep the local pointer visible over the video
+        #[arg(long)]
+        local_cursor: bool,
+        /// Request an extended monitor even when configured for mirror
+        #[arg(long, conflicts_with = "mirror")]
+        extend: bool,
         /// Show frame rate, bitrate and round trip time
         #[arg(long)]
         stats: bool,
@@ -223,6 +242,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
         Command::Serve {
             mirror,
             allow_mirror,
+            clipboard,
             listen,
             port,
             allow,
@@ -252,6 +272,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                 allow_mirror: allow_mirror
                     || cfg.get_parsed("server", "allow_mirror")?.unwrap_or(false),
                 mirror: mirror || cfg.get_parsed("server", "mirror")?.unwrap_or(false),
+                clipboard: clipboard || cfg.get_parsed("server", "clipboard")?.unwrap_or(false),
                 audit: audit::Audit::new(cfg.get("server", "audit"))?,
                 tls: crypto::server_context(&cfg)?,
                 listen: listen
@@ -287,25 +308,38 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             refresh,
             windowed,
             no_grab,
+            clipboard,
+            no_clipboard,
+            no_reconnect,
+            local_cursor,
+            extend,
             stats,
         } => {
             let host = host_from(host, &cfg)?;
             let ip = net::resolve_host(&host)?;
+            let port = port
+                .or(cfg.get_parsed("client", "port")?)
+                .unwrap_or(proto::DEFAULT_PORT);
+            let cfg = cfg.with_view(&host, port)?;
             let size = match size {
                 Some(s) => Some(s),
                 None => cfg
                     .get("client", "size")
+                    .filter(|v| *v != "auto")
                     .map(proto::parse_size)
                     .transpose()
                     .map_err(|e| anyhow::anyhow!(e))?,
             };
             let opts = client::ConnectOptions {
-                mirror: mirror || cfg.get_parsed("client", "mirror")?.unwrap_or(false),
+                mirror: !extend && (mirror || cfg.get_parsed("client", "mirror")?.unwrap_or(false)),
+                clipboard: !no_clipboard
+                    && (clipboard || cfg.get_parsed("client", "clipboard")?.unwrap_or(false)),
+                reconnect: !no_reconnect && cfg.get_parsed("client", "reconnect")?.unwrap_or(true),
+                local_cursor: local_cursor
+                    || cfg.get_parsed("client", "local_cursor")?.unwrap_or(false),
                 tls: crypto::client_context(&cfg, &host)?,
                 host,
-                port: port
-                    .or(cfg.get_parsed("client", "port")?)
-                    .unwrap_or(proto::DEFAULT_PORT),
+                port,
                 monitor: monitor
                     .or(cfg.get_parsed("client", "monitor")?)
                     .unwrap_or(0),

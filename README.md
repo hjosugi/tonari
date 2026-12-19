@@ -28,7 +28,7 @@ client see and control the primary screen.
 Run either command on the client.
 
 ```sh
-tonari connect e14 --mirror --windowed --no-grab
+tonari connect e14 --mirror --windowed
 tonari connect e14 --mirror --size 1280x720   # downscale the video on the GPU
 ```
 
@@ -44,9 +44,9 @@ An idle desktop sends fewer frames.
   virtual monitor of exactly the client's resolution and refresh rate; when it
   leaves, the monitor goes away. A dropped connection keeps the monitor for a
   grace period (20 s) so a Wi-Fi hiccup does not shuffle your windows.
-- **The pointer never lags.** The client shows its own cursor, drawn by its own
-  compositor; only the position is sent. The pointer maps 1:1 onto the remote
-  monitor.
+- **See the remote cursor.** Servers from 0.3.0 include the cursor in the
+  video, including text and resize cursors. To see movement immediately,
+  enable the local pointer too. Older servers use the local pointer.
 - **All keys go across**, including Super, Alt+Tab and other system shortcuts,
   as physical key codes, so the server's keyboard layout and input method
   apply.
@@ -217,7 +217,8 @@ monitor. Arrange it in the server's display settings like any other monitor.
 | keys (client) | action |
 |---|---|
 | Ctrl+Alt+Shift+D | back to this PC (minimize; video pauses, the monitor stays) |
-| Ctrl+Alt+Shift+Q | disconnect |
+| Ctrl+Alt+Shift+Q | disconnect and exit |
+| Ctrl+Alt+Shift+, | open settings |
 | Ctrl+Alt+Shift+M | switch between extended and mirror mode |
 | Ctrl+Alt+Shift+X | toggle fullscreen |
 | Ctrl+Alt+Shift+S | show frame rate, bitrate and round trip time |
@@ -227,6 +228,34 @@ The first time the window takes focus, GNOME asks whether tonari may inhibit
 system shortcuts; allow it to send Super and Alt+Tab across, or start with
 `--no-grab`. `tonari toggle` (or starting `tonari connect` again) shows or
 hides a running window, handy for a global shortcut.
+
+### Settings and clipboard
+
+Use **設定** (Settings) at the top left or move the pointer to the top center
+in fullscreen. Escape cancels changes.
+
+- Drag the window edges for a proportional fit. Changing the resolution or
+  mirror mode reconnects. This resizes the virtual display in extended mode
+  and may move its windows. In mirror mode it caps the video resolution.
+- **切断** disconnects and leaves the window open. **再接続** reconnects.
+  **終了** quits. Automatic retries only apply to connection failures.
+- **保存して適用** saves preferences for the host and port in
+  `~/.local/state/tonari/view-*.ini`. Command line flags override saved
+  preferences, which override `[client]` defaults. Use `--extend` to override
+  a saved mirror preference.
+
+To exchange clipboard data, update both ends to 0.3.0 or later. Set
+`clipboard = true` in `[server]`, run `systemctl --user restart tonari.service`
+and enable **クリップボードを共有** in client settings. You can also start
+both ends with `--clipboard`.
+
+- Ctrl+V, Ctrl+Shift+V and Shift+Insert send local data. New copies on the
+  server replace the local clipboard. Connecting alone sends no clipboard data.
+- Only the focused session shares UTF-8 text or PNG images up to 1 MiB each.
+  Data travels on the TLS control connection and is excluded from logs.
+  File transfers are unsupported.
+- Other apps on the host can also copy sensitive data during a session.
+  Turn off sharing before handling secrets or start with `--no-clipboard`.
 
 ### Options and config
 
@@ -239,6 +268,8 @@ under `[client]` or `[server]`:
 | `[client] monitor` | 0 | local monitor to use |
 | `[client] size`, `refresh` | the local monitor's | remote monitor mode, e.g. `2560x1440` |
 | `[client] windowed`, `grab_shortcuts`, `stats` | false, true, false | |
+| `[client] reconnect`, `local_cursor` | true, false | `--no-reconnect` disables retries, `--local-cursor` displays the local pointer |
+| `[client] clipboard`, `[server] clipboard` | false, false | both ends must opt in |
 | `[client] mirror` | false | request a mirror on connect |
 | `[server] allow_mirror` | false | let paired clients request a mirror |
 | `[server] mirror` | false | always share the primary screen |
@@ -319,6 +350,7 @@ GStreamer and VA-API.
 cargo test
 cargo test --release packet_cost -- --ignored --nocapture
 cargo build --release --bins --examples
+scripts/desktop-e2e.py  # desktop controls and sharing, needs PyGObject and wl-clipboard
 TONARI_E2E_MIRROR=1 scripts/e2e.sh  # mirror, pointer scaling, mode switching
 scripts/e2e.sh     # nested headless mutter: monitor, video, input, latency
 ```

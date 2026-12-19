@@ -92,6 +92,7 @@ pub enum Hotkey {
     Fullscreen,
     Stats,
     Mirror,
+    Settings,
 }
 
 // evdev codes of the hotkey letters. Physical keys, so the shortcuts sit in
@@ -113,6 +114,7 @@ pub fn hotkey(evdev_code: u32, ctrl: bool, alt: bool, shift: bool) -> Option<Hot
         KEY_X => Some(Hotkey::Fullscreen),
         KEY_S => Some(Hotkey::Stats),
         KEY_M => Some(Hotkey::Mirror),
+        51 => Some(Hotkey::Settings), // KEY_COMMA
         _ => None,
     }
 }
@@ -122,12 +124,16 @@ pub fn hotkey(evdev_code: u32, ctrl: bool, alt: bool, shift: bool) -> Option<Hot
 /// Wayland clients repeat keys themselves, so a second press of a held key is
 /// a local repeat and must not reach the server, which repeats on its own. A
 /// release is only forwarded for something whose press was.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct PressedSet {
     down: BTreeSet<u32>,
 }
 
 impl PressedSet {
+    pub fn contains(&self, code: u32) -> bool {
+        self.down.contains(&code)
+    }
+
     pub fn update(&mut self, code: u32, pressed: bool) -> bool {
         if pressed {
             self.press(code)
@@ -201,6 +207,8 @@ mod tests {
 
     #[test]
     fn hotkeys() {
+        assert_eq!(hotkey(51, true, true, true), Some(Hotkey::Settings));
+        assert_eq!(hotkey(51, true, false, false), None);
         assert_eq!(hotkey(KEY_M, true, true, true), Some(Hotkey::Mirror));
         assert_eq!(hotkey(KEY_D, true, true, true), Some(Hotkey::Local));
         assert_eq!(hotkey(KEY_Q, true, true, true), Some(Hotkey::Quit));

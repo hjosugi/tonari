@@ -35,6 +35,7 @@ const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(150);
 pub struct ServeOptions {
     pub mirror: bool,
     pub allow_mirror: bool,
+    pub clipboard: bool,
     pub audit: Audit,
     pub tls: openssl::ssl::SslContext,
     pub listen: IpAddr,
@@ -48,6 +49,7 @@ pub struct ServeOptions {
 }
 
 struct Conn {
+    clipboard: Option<crate::clipboard::Host>,
     session: Option<Session>,
     inputs: u64,
     stream: TcpStream,
@@ -312,6 +314,7 @@ impl Server {
                 continue;
             };
             let conn = Conn {
+                clipboard: None,
                 session: None,
                 inputs: 0,
                 stream,
@@ -411,6 +414,7 @@ impl Server {
                 .audit
                 .record(session, Event::Disconnect, Some(conn.inputs));
         }
+        conn.clipboard = None;
         conn.tls.close();
         let _ = conn.stream.shutdown(Shutdown::Both);
         let Some(cid) = conn.client_id else { return };
@@ -872,6 +876,8 @@ impl Server {
         }
         conn.sent_ready = true;
         conn.send(&Msg::Ready {
+            cursor: true,
+            clipboard: self.opts.clipboard,
             codec: self.opts.codec.name.to_string(),
             mirror: d.mirror,
             w: d.width,
@@ -983,7 +989,14 @@ impl Server {
                     d.force_keyframe(false);
                 }
             }
+            Msg::ClipboardFocus { active } => self.clipboard_focus(id, active),
+            Msg::Clipboard { chunk } => {
+                if let Some(host) = self.conns.get_mut(&id).and_then(|c| c.clipboard.as_mut()) {
+                    host.receive(chunk);
+                }
+            }
             Msg::Pause => {
+                self.clipboard_focus(id, false);
                 if let Some(d) = self.display_of(id) {
                     d.set_paused(true);
                 }
@@ -1028,6 +1041,55 @@ impl Server {
                     conn.inputs = conn.inputs.saturating_add(1);
                 }
             }
+        }
+    }
+
+    fn clipboard_focus(&mut self, id: u64, active: bool) {
+        if !self.opts.clipboard {
+            return;
+        }
+        if !active {
+            if let Some(conn) = self.conns.get_mut(&id) {
+                conn.clipboard = None;
+            }
+            return;
+        }
+        let Some(path) = self
+            .display_of(id)
+            .filter(|d| d.open)
+            .and_then(|d| d.vm.as_ref())
+            .map(|vm| vm.rd_path.clone())
+        else {
+            return;
+        };
+        // One system clipboard. Do not bridge selections across paired clients.
+        let busy = self
+            .conns
+            .iter()
+            .any(|(&other, c)| other != id && c.clipboard.is_some());
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        if !conn.sent_ready || conn.clipboard.is_some() {
+            return;
+        }
+        let weak = self.weak.clone();
+        if !busy
+            && let Ok(host) = crate::clipboard::Host::enable(&self.bus, &path, move |data| {
+                if let Some(s) = weak.upgrade()
+                    && let Some(c) = s
+                        .borrow_mut()
+                        .conns
+                        .get_mut(&id)
+                        .filter(|c| c.clipboard.is_some())
+                {
+                    data.send(|m| c.send(m));
+                }
+            })
+        {
+            conn.clipboard = Some(host);
+        } else {
+            conn.send(&Msg::ClipboardFocus { active: false });
         }
     }
 

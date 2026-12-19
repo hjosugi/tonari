@@ -24,12 +24,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 pub enum LinkEvent {
     /// Video is about to flow to `udp`.
     Ready {
+        clipboard: bool,
+        cursor: bool,
         codec: String,
         width: u32,
         height: u32,
         udp: UdpSocket,
         video: Opener,
     },
+    Clipboard(crate::clipboard::Chunk),
+    ClipboardUnavailable,
     /// The server reported a problem.
     ServerError(String),
     /// The link is over; make a new one to retry.
@@ -299,6 +303,8 @@ impl Link {
                 self.set_punch_interval(PUNCH_FAST);
             }
             Msg::Ready {
+                clipboard,
+                cursor,
                 codec,
                 w,
                 h,
@@ -324,6 +330,8 @@ impl Link {
                 self.set_punch_interval(PUNCH_SLOW);
                 match udp {
                     Ok(udp) => events.push(LinkEvent::Ready {
+                        clipboard,
+                        cursor,
                         codec,
                         width: w,
                         height: h,
@@ -335,6 +343,10 @@ impl Link {
                         return;
                     }
                 }
+            }
+            Msg::Clipboard { chunk } if self.is_ready() => events.push(LinkEvent::Clipboard(chunk)),
+            Msg::ClipboardFocus { active: false } if self.is_ready() => {
+                events.push(LinkEvent::ClipboardUnavailable)
             }
             Msg::Pong { id } => {
                 let mut i = self.inner.borrow_mut();

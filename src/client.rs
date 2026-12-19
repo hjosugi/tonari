@@ -2,9 +2,9 @@
 //!
 //! The window shows the remote virtual monitor, normally fullscreen. While it
 //! has focus every key, click and scroll goes to the remote machine, system
-//! shortcuts included. The pointer is the local one, drawn by the local
-//! compositor, so it moves without any network delay; only its position is
-//! sent.
+//! shortcuts included. The server can composite the actual desktop cursor.
+//! Keep a local fallback for older servers and high-latency connections.
+mod settings;
 
 use std::cell::RefCell;
 use std::net::IpAddr;
@@ -15,6 +15,7 @@ use gstreamer::prelude::{ElementExt, PadExt};
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, graphene};
 
+use crate::clipboard;
 use crate::geometry;
 use crate::inputmap::{self, Hotkey, PressedSet, ScrollKind};
 use crate::link::{Hello, Link, LinkEvent};
@@ -25,6 +26,9 @@ use crate::receiver::{Receiver, ReceiverEvent};
 #[derive(Clone)]
 pub struct ConnectOptions {
     pub mirror: bool,
+    pub reconnect: bool,
+    pub local_cursor: bool,
+    pub clipboard: bool,
     pub tls: openssl::ssl::SslContext,
     pub host: String,
     pub port: u16,
@@ -45,6 +49,7 @@ window.tonari { background-color: #000000; }
   padding: 12px 16px;
   border-radius: 6px;
 }
+.tonari-hint { font-size: 0.875rem; }
 .tonari-stats {
   color: #ffffff;
   background-color: rgba(0, 0, 0, 0.75);
@@ -53,6 +58,12 @@ window.tonari { background-color: #000000; }
   padding: 4px 8px;
 }
 ";
+
+struct Paste {
+    task: glib::JoinHandle<()>,
+    held: PressedSet,
+    events: Vec<Msg>,
+}
 
 struct Client {
     opts: ConnectOptions,
@@ -70,6 +81,13 @@ struct Client {
     buttons: PressedSet,
     pointer: (f64, f64),
     hidden: bool,
+    cursor: bool,
+    cursor_hidden: bool,
+    clipboard: bool,
+    sharing: bool,
+    incoming: clipboard::Incoming,
+    paste: Option<Paste>,
+    grab_requested: bool,
     quitting: bool,
     retry_delay: Duration,
     retry: Option<glib::SourceId>,
@@ -148,7 +166,10 @@ pub fn run(opts: ConnectOptions, host_ip: IpAddr, client_id: String) -> anyhow::
         }
         if let Some(c) = state.borrow().as_ref() {
             let mirror = args[2] == "mirror";
-            if c.borrow().opts.mirror == mirror {
+            if c.borrow().link.is_none() && c.borrow().retry.is_none() {
+                c.borrow_mut().opts.mirror = mirror;
+                Client::restart(c);
+            } else if c.borrow().opts.mirror == mirror {
                 Client::toggle(c);
             } else {
                 Client::switch_mode(c, mirror);
@@ -191,7 +212,10 @@ impl Client {
             .build();
         window.add_css_class("tonari");
 
+        let header = gtk4::HeaderBar::new();
+        window.set_titlebar(Some(&header));
         let picture = gtk4::Picture::new();
+        picture.set_cursor_from_name(Some("default"));
         picture.set_content_fit(gtk4::ContentFit::Contain);
         picture.set_hexpand(true);
         picture.set_vexpand(true);
@@ -204,12 +228,14 @@ impl Client {
         status.set_halign(gtk4::Align::Center);
         status.set_valign(gtk4::Align::Center);
         status.set_wrap(true);
+        status.set_can_target(false);
         status.set_max_width_chars(60);
 
         let stats = gtk4::Label::new(None);
         stats.add_css_class("tonari-stats");
         stats.set_halign(gtk4::Align::Start);
         stats.set_valign(gtk4::Align::End);
+        stats.set_can_target(false);
         stats.set_margin_start(16);
         stats.set_margin_bottom(16);
         stats.set_visible(opts.stats);
@@ -235,7 +261,14 @@ impl Client {
                 stream: (w, h),
                 keys: PressedSet::default(),
                 buttons: PressedSet::default(),
-                pointer: (0.0, 0.0),
+                pointer: (-1.0, -1.0),
+                cursor: false,
+                cursor_hidden: false,
+                clipboard: false,
+                sharing: false,
+                incoming: clipboard::Incoming::default(),
+                paste: None,
+                grab_requested: false,
                 hidden: false,
                 quitting: false,
                 retry_delay: Duration::from_millis(500),
@@ -244,28 +277,45 @@ impl Client {
             })
         });
 
-        let input = gtk4::EventControllerLegacy::new();
-        input.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        {
-            let weak = Rc::downgrade(&client);
-            input.connect_event(move |_, event| {
-                let Some(c) = weak.upgrade() else {
-                    return glib::Propagation::Proceed;
-                };
-                let (propagation, hotkey) = c.borrow_mut().on_input(event);
-                if let Some(h) = hotkey {
-                    let weak = weak.clone();
-                    // Act outside the event handler and the borrow.
-                    glib::idle_add_local_once(move || {
-                        if let Some(c) = weak.upgrade() {
-                            Client::hotkey(&c, h);
-                        }
-                    });
-                }
-                propagation
-            });
+        settings::controls(&client, &header, &overlay);
+        // Capture keys before GTK accelerators, but restrict pointer events to
+        // the video, leaving the title bar and fullscreen controls local.
+        for keyboard in [true, false] {
+            let input = gtk4::EventControllerLegacy::new();
+            input.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            {
+                let weak = Rc::downgrade(&client);
+                input.connect_event(move |_, event| {
+                    let Some(c) = weak.upgrade() else {
+                        return glib::Propagation::Proceed;
+                    };
+                    if keyboard
+                        != matches!(
+                            event.event_type(),
+                            gdk::EventType::KeyPress | gdk::EventType::KeyRelease
+                        )
+                    {
+                        return glib::Propagation::Proceed;
+                    }
+                    let (propagation, hotkey) = c.borrow_mut().on_input(event);
+                    if let Some(h) = hotkey {
+                        let weak = weak.clone();
+                        // Act outside the event handler and the borrow.
+                        glib::idle_add_local_once(move || {
+                            if let Some(c) = weak.upgrade() {
+                                Client::hotkey(&c, h);
+                            }
+                        });
+                    }
+                    propagation
+                });
+            }
+            if keyboard {
+                window.add_controller(input);
+            } else {
+                offload.add_controller(input);
+            }
         }
-        window.add_controller(input);
 
         {
             let weak = Rc::downgrade(&client);
@@ -342,7 +392,7 @@ impl Client {
         }
         let (w, h, hz) = c.request;
         c.set_status(Some(&format!(
-            "Connecting to {} ({}x{} @ {:.0} Hz)…",
+            "{} に接続中（{} × {}、{:.0} Hz）…",
             c.opts.host, w, h, hz
         )));
         let weak = c.weak.clone();
@@ -373,10 +423,17 @@ impl Client {
         if c.quitting || c.retry.is_some() {
             return;
         }
+        if !c.opts.reconnect {
+            c.set_status(Some(&format!(
+                "{} との接続が切れました\n{reason}\n設定から再接続できます",
+                c.opts.host
+            )));
+            return;
+        }
         let delay = c.retry_delay;
         c.retry_delay = (delay * 2).min(Duration::from_secs(5));
         c.set_status(Some(&format!(
-            "Disconnected from {}: {reason}\nRetrying…",
+            "{} との接続が切れました\n{reason}\n再接続中…",
             c.opts.host
         )));
         let weak = c.weak.clone();
@@ -390,6 +447,8 @@ impl Client {
     fn on_link(this: &Shared, ev: LinkEvent) {
         match ev {
             LinkEvent::Ready {
+                clipboard,
+                cursor,
                 codec,
                 width,
                 height,
@@ -449,12 +508,34 @@ impl Client {
                 }
                 c.receiver = Some(receiver);
                 c.stream = (width, height);
+                c.cursor = cursor;
+                c.pointer = (-1., -1.);
+                c.clipboard = clipboard;
+                c.focus_changed();
                 c.retry_delay = Duration::from_millis(500);
                 c.set_status(None);
+                if c.opts.clipboard && !clipboard {
+                    c.notice("接続先のクリップボード共有が無効です。設定をご確認ください");
+                }
                 log::info!("showing {}x{} {}", width, height, codec.name);
                 if c.hidden {
                     c.send(&Msg::Pause);
                 }
+            }
+            LinkEvent::Clipboard(chunk) => {
+                let mut c = this.borrow_mut();
+                if c.sharing
+                    && c.window.is_active()
+                    && let Some(data) = c.incoming.push(chunk)
+                {
+                    data.publish(&c.window.clipboard());
+                }
+            }
+            LinkEvent::ClipboardUnavailable => {
+                let mut c = this.borrow_mut();
+                c.clipboard = false;
+                c.focus_changed();
+                c.notice("接続先のクリップボードを利用できません");
             }
             LinkEvent::ServerError(msg) => {
                 this.borrow()
@@ -465,6 +546,9 @@ impl Client {
                     let mut c = this.borrow_mut();
                     c.link = None;
                     c.receiver = None;
+                    c.clipboard = false;
+                    c.cursor = false;
+                    c.focus_changed();
                     c.picture.set_paintable(None::<&gdk::Paintable>);
                     // The server lost everything we held down along with us.
                     c.keys.release_all();
@@ -483,7 +567,24 @@ impl Client {
         }
     }
 
+    fn notice(&self, text: &str) {
+        self.set_status(Some(text));
+        let weak = self.weak.clone();
+        let text = text.to_string();
+        glib::timeout_add_local_once(Duration::from_secs(4), move || {
+            if let Some(c) = weak.upgrade()
+                && c.borrow().status.text() == text
+            {
+                c.borrow().set_status(None);
+            }
+        });
+    }
+
     fn release_remote(&mut self) {
+        if let Some(paste) = self.paste.take() {
+            paste.task.abort();
+            self.keys = paste.held;
+        }
         for k in self.keys.release_all() {
             self.send(&Msg::Key { k, p: false });
         }
@@ -492,20 +593,39 @@ impl Client {
         }
     }
 
+    fn set_cursor_hidden(&mut self, hidden: bool) {
+        let hide = hidden && self.cursor && !self.opts.local_cursor && self.window.is_active();
+        if self.cursor_hidden != hide {
+            self.cursor_hidden = hide;
+            self.picture
+                .set_cursor_from_name(Some(if hide { "none" } else { "default" }));
+        }
+    }
+
     fn focus_changed(&mut self) {
-        let active = self.window.is_active();
+        let active =
+            self.window.is_active() && !self.hidden && !self.quitting && self.receiver.is_some();
         if !active {
             self.release_remote();
+            self.set_cursor_hidden(false);
         }
-        if !self.opts.grab_shortcuts {
+        let sharing = active && self.opts.clipboard && self.clipboard;
+        if sharing != self.sharing {
+            self.sharing = sharing;
+            self.incoming = clipboard::Incoming::default();
+            self.send(&Msg::ClipboardFocus { active: sharing });
+        }
+        let grab = active && self.opts.grab_shortcuts;
+        if grab == self.grab_requested {
             return;
         }
+        self.grab_requested = grab;
         if let Some(t) = self
             .window
             .surface()
             .and_then(|s| s.downcast::<gdk::Toplevel>().ok())
         {
-            if active {
+            if grab {
                 t.inhibit_system_shortcuts(None::<&gdk::Event>);
             } else {
                 t.restore_system_shortcuts();
@@ -519,10 +639,11 @@ impl Client {
         }
         self.hidden = hidden;
         if hidden {
-            self.release_remote();
+            self.focus_changed();
             self.send(&Msg::Pause);
         } else {
             self.send(&Msg::Resume);
+            self.focus_changed();
         }
     }
 
@@ -545,10 +666,46 @@ impl Client {
         ))
     }
 
+    // Delay just the keyboard while reading a local selection. Preserve the
+    // order of Ctrl/V releases, even when the source is an asynchronous app.
+    fn start_paste(&mut self, code: u32) {
+        let weak = self.weak.clone();
+        let clipboard = self.window.clipboard();
+        let task = glib::spawn_future_local(async move {
+            let data = clipboard::local(clipboard).await;
+            let Some(c) = weak.upgrade() else {
+                return;
+            };
+            let mut c = c.borrow_mut();
+            if !c.sharing || !c.window.is_active() {
+                c.release_remote();
+                return;
+            }
+            let Some(paste) = c.paste.take() else {
+                return;
+            };
+            if let Some(content) = &data {
+                content.send(|msg| c.send(msg));
+            } else {
+                c.notice("貼り付けできません。共有できるのは 1 MiB 以下のテキストと PNG です");
+            }
+            for msg in paste.events {
+                if data.is_some() || !matches!(msg, Msg::Key { k, .. } if k == code) {
+                    c.send(&msg);
+                }
+            }
+        });
+        self.paste = Some(Paste {
+            task,
+            held: self.keys.clone(),
+            events: vec![],
+        });
+    }
+
     fn on_input(&mut self, event: &gdk::Event) -> (glib::Propagation, Option<Hotkey>) {
         use gdk::EventType as T;
         use glib::Propagation::{Proceed, Stop};
-        let ready = self.link.as_ref().is_some_and(Link::is_ready);
+        let ready = self.receiver.is_some() && !self.hidden && !self.quitting;
         match event.event_type() {
             T::KeyPress | T::KeyRelease => {
                 let Some(k) = event.downcast_ref::<gdk::KeyEvent>() else {
@@ -574,14 +731,43 @@ impl Client {
                 if !ready {
                     return (Proceed, None);
                 }
-                if pressed {
-                    if self.keys.press(code) {
-                        self.send(&Msg::Key { k: code, p: true });
+                let mods = k.modifier_state();
+                let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+                let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                if pressed
+                    && self.sharing
+                    && self.paste.is_none()
+                    && !mods.intersects(
+                        gdk::ModifierType::ALT_MASK
+                            | gdk::ModifierType::SUPER_MASK
+                            | gdk::ModifierType::META_MASK,
+                    )
+                    && ((ctrl && code == 47) || (!ctrl && shift && code == 110))
+                    && !self.window.clipboard().is_local()
+                    && !self.keys.contains(code)
+                {
+                    self.start_paste(code);
+                }
+                if self.keys.update(code, pressed) {
+                    let msg = Msg::Key {
+                        k: code,
+                        p: pressed,
+                    };
+                    if let Some(paste) = &mut self.paste {
+                        if paste.events.len() < 256 {
+                            paste.events.push(msg);
+                        } else {
+                            self.release_remote();
+                        }
+                    } else {
+                        self.send(&msg);
                     }
-                } else if self.keys.release(code) {
-                    self.send(&Msg::Key { k: code, p: false });
                 }
                 (Stop, None)
+            }
+            T::LeaveNotify => {
+                self.set_cursor_hidden(false);
+                (Proceed, None)
             }
             T::MotionNotify => {
                 if !ready {
@@ -590,6 +776,7 @@ impl Client {
                 let Some((x, y, inside)) = self.stream_point(event) else {
                     return (Proceed, None);
                 };
+                self.set_cursor_hidden(inside);
                 if !inside && self.buttons.is_empty() {
                     return (Proceed, None);
                 }
@@ -660,6 +847,7 @@ impl Client {
     fn hotkey(this: &Shared, h: Hotkey) {
         let window = this.borrow().window.clone();
         match h {
+            Hotkey::Settings => settings::show(this),
             Hotkey::Local => window.minimize(),
             Hotkey::Quit => window.close(),
             Hotkey::Fullscreen => {
@@ -688,32 +876,32 @@ impl Client {
                 .as_ref()
                 .is_some_and(|l| l.is_ready() && !l.allows_mirror())
         {
-            let c = this.borrow();
-            c.set_status(Some(
-                "Mirror unavailable. Update the server and set [server] allow_mirror = true.",
-            ));
-            let weak = c.weak.clone();
-            glib::timeout_add_local_once(Duration::from_secs(4), move || {
-                if let Some(c) = weak.upgrade()
-                    && c.borrow().link.as_ref().is_some_and(Link::is_ready)
-                {
-                    c.borrow().set_status(None);
-                }
-            });
+            this.borrow()
+                .notice("接続先を更新し、[server] の allow_mirror を true にしてください");
             return;
         }
-        // Release held keys and end the previous capture before requesting
-        // the other mode. quit suppresses automatic retries during teardown.
+        this.borrow_mut().opts.mirror = mirror;
+        Self::restart(this);
+    }
+
+    fn restart(this: &Shared) {
+        // Suppress retries while tearing down the previous session.
         Self::quit(this);
         let window = {
             let mut c = this.borrow_mut();
             c.quitting = false;
-            c.opts.mirror = mirror;
             c.retry_delay = Duration::from_millis(500);
             c.window.clone()
         };
         window.present();
         Self::connect(this);
+    }
+
+    fn disconnect(this: &Shared) {
+        Self::quit(this);
+        let mut c = this.borrow_mut();
+        c.quitting = false;
+        c.set_status(Some("切断しました。設定から再接続できます"));
     }
 
     fn toggle(this: &Shared) {
@@ -729,7 +917,7 @@ impl Client {
         let (link, retry) = {
             let mut c = this.borrow_mut();
             c.quitting = true;
-            c.release_remote();
+            c.focus_changed();
             (c.link.take(), c.retry.take())
         };
         if let Some(r) = retry {
@@ -749,7 +937,7 @@ impl Client {
             return;
         }
         let Some(r) = &self.receiver else {
-            self.stats.set_text("no video");
+            self.stats.set_text("映像なし");
             return;
         };
         let (frames, bytes) = r.take_stats();

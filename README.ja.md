@@ -22,7 +22,7 @@ tonari は、ある Linux PC の画面・キーボード・マウスを、隣の
 接続元で次のように実行します。
 
 ```sh
-tonari connect e14 --mirror --windowed --no-grab
+tonari connect e14 --mirror --windowed
 tonari connect e14 --mirror --size 1280x720   # 転送する映像を縮小
 ```
 
@@ -31,7 +31,7 @@ tonari connect e14 --mirror --size 1280x720   # 転送する映像を縮小
 ## 手元にあるように感じる仕組み
 
 - **拡張表示ではモニターが 1 枚増えます。** クライアントがつなぐと、mutter がクライアントの解像度とリフレッシュレートどおりの仮想モニターを追加し、切るとなくなります。挨拶なしに切れた場合は 20 秒待つので、Wi-Fi が一瞬途切れてもウィンドウの配置は崩れません。
-- **ポインタは遅れません。** カーソルはクライアント側の合成器が描き、送るのは位置だけです。リモートのモニターに 1 対 1 で対応します。
+- **カーソルの形も共有します。** 0.3.0 以降の接続先では、文字入力やサイズ変更のカーソルも映像に含めます。通信の遅れが気になる場合は、設定で手元のカーソルも表示できます。旧サーバーでは手元のカーソルを使います。
 - **キーはすべて送ります。** Super や Alt+Tab などのシステムショートカットも含め、物理キーコードで送るので、サーバー側のキー配列と入力メソッドがそのまま効きます。
 - **経路が短い。** GPU からの取り込み (DMA-BUF) → B フレームなし・参照 1 枚・小さなバッファで VA-API 符号化 → UDP の RTP → VA-API 復号 → DMA-BUF のまま GTK と合成器へ。ジッタバッファは置かず、パケットを落としたら待たずにキーフレームを要求します。
 
@@ -177,13 +177,28 @@ tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元�
 | キー (クライアント) | 動作 |
 |---|---|
 | Ctrl+Alt+Shift+D | この PC に戻る (最小化。映像は止め、モニターは残す) |
-| Ctrl+Alt+Shift+Q | 切断する |
+| Ctrl+Alt+Shift+Q | 切断して終了する |
+| Ctrl+Alt+Shift+, | 設定を開く |
 | Ctrl+Alt+Shift+M | 拡張とミラーを切り替える |
 | Ctrl+Alt+Shift+X | 全画面の切り替え |
 | Ctrl+Alt+Shift+S | フレームレート、ビットレート、往復時間の表示 |
 | Super+Esc | GNOME の機能: システムショートカットを手元のデスクトップに戻す |
 
 ウィンドウに初めてフォーカスが移ったとき、GNOME が「ショートカットの横取りを許可するか」を尋ねます。Super や Alt+Tab も送るなら許可してください。送らない場合は `--no-grab` で起動します。`tonari toggle` (または `tonari connect` をもう一度実行) で、動いているウィンドウを出したり隠したりできるので、グローバルショートカットに割り当てると便利です。
+
+### 設定とクリップボード共有
+
+ウィンドウ左上の「設定」を押します。全画面では画面上端の中央にポインタを移すとボタンが出ます。Esc で変更を破棄できます。
+
+- ウィンドウの端をドラッグすると映像が縦横比を保って収まります。設定で解像度やミラー共有を変えると再接続します。拡張では仮想画面の大きさが変わり、ウィンドウが他の画面に移る場合があります。ミラーでは映像の上限だけを変えます。
+- 「切断」はウィンドウを残し、「終了」は閉じます。通信が切れたときは既定で自動再接続します。「切断」後は「再接続」を押すまで待機します。
+- 「保存して適用」で接続先とポートごとに `~/.local/state/tonari/view-*.ini` に保存します。起動時はコマンドライン、保存した設定、`[client]` の順に優先します。`--extend` で拡張を指定できます。
+
+両端を 0.3.0 以降に更新し、接続先の `[server]` に `clipboard = true` を追加して `systemctl --user restart tonari.service` を実行します。接続元の「クリップボードを共有」もオンにします。両端の `--clipboard` でも有効にできます。
+
+- 接続元からは Ctrl+V、Ctrl+Shift+V、Shift+Insert で送ります。接続先で新しくコピーした内容は接続元のクリップボードを置き換えます。接続時に既存の内容は送信しません。
+- テキストと PNG を 1 件 1 MiB まで、フォーカスのある接続で共有します。TLS 制御接続を使い、内容はログに残しません。ファイル転送には対応していません。
+- 共有中は接続先の別のアプリがコピーした情報も届きます。機密情報を扱う場合は共有をオフにしてください。`--no-clipboard` でも無効にできます。
 
 ### オプションと設定ファイル
 
@@ -195,6 +210,8 @@ tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元�
 | `[client] monitor` | 0 | 使う手元のモニター |
 | `[client] size`, `refresh` | 手元のモニターの値 | リモートのモニターのモード。例: `2560x1440` |
 | `[client] windowed`, `grab_shortcuts`, `stats` | false, true, false | |
+| `[client] reconnect`, `local_cursor` | true, false | `--no-reconnect` で自動再接続を無効化、`--local-cursor` で手元のカーソルを表示 |
+| `[client] clipboard`, `[server] clipboard` | false, false | 両端で許可した場合のみ共有 |
 | `[client] mirror` | false | 接続元からミラーを要求する |
 | `[server] allow_mirror` | false | 登録済みクライアントにミラー要求を許可する |
 | `[server] mirror` | false | すべての接続で本体のプライマリ画面を共有する |
@@ -265,6 +282,7 @@ Tailscale、GTK、GStreamer、VA-API はこの確認の対象外です。
 cargo test
 cargo test --release packet_cost -- --ignored --nocapture
 cargo build --release --bins --examples
+scripts/desktop-e2e.py  # GTK 間の入力・共有・再接続。PyGObject と wl-clipboard が必要
 TONARI_E2E_MIRROR=1 scripts/e2e.sh  # ミラー・入力座標・表示切り替え
 scripts/e2e.sh     # 入れ子の headless mutter で、モニター・映像・入力・遅延を確認
 ```

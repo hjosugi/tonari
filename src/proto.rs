@@ -79,8 +79,16 @@ pub enum Msg {
         w: u32,
         h: u32,
         #[serde(default)]
+        clipboard: bool,
+        #[serde(default)]
+        cursor: bool,
+        #[serde(default)]
         mirror: bool,
     },
+    #[serde(rename = "clip-focus")]
+    ClipboardFocus { active: bool },
+    #[serde(rename = "clip")]
+    Clipboard { chunk: crate::clipboard::Chunk },
     #[serde(rename = "pong")]
     Pong { id: u64 },
     #[serde(rename = "error")]
@@ -300,6 +308,8 @@ mod tests {
             Msg::Bye,
             Msg::Ready {
                 codec: "h264".into(),
+                clipboard: true,
+                cursor: true,
                 mirror: true,
                 w: 1920,
                 h: 1080,

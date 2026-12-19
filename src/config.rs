@@ -58,6 +58,36 @@ impl Config {
         Config { values }
     }
 
+    // View preferences never override the server, pairing, or TLS policy.
+    pub fn with_view(mut self, host: &str, port: u16) -> anyhow::Result<Self> {
+        match std::fs::read_to_string(view_path(host, port)) {
+            Ok(text) => self.merge_view(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(self)
+    }
+
+    fn merge_view(&mut self, text: &str) {
+        for ((section, key), value) in Self::parse(text).values {
+            if section == "client"
+                && matches!(
+                    key.as_str(),
+                    "size"
+                        | "mirror"
+                        | "windowed"
+                        | "grab_shortcuts"
+                        | "local_cursor"
+                        | "reconnect"
+                        | "clipboard"
+                        | "stats"
+                )
+            {
+                self.values.insert((section, key), value);
+            }
+        }
+    }
+
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
         self.values
             .get(&(section.to_string(), key.to_string()))
@@ -90,6 +120,11 @@ impl Config {
             })
             .unwrap_or_default()
     }
+}
+
+pub fn view_path(host: &str, port: u16) -> PathBuf {
+    let name = gtk4::glib::uri_escape_string(host, None::<&str>, false);
+    state_dir().join(format!("view-{name}-{port}.ini"))
 }
 
 fn home() -> PathBuf {
@@ -131,6 +166,21 @@ pub fn client_id() -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_is_scoped_to_presentation_and_input() {
+        assert_eq!(
+            view_path("../../test", 1).parent(),
+            Some(state_dir().as_path())
+        );
+        let mut c = Config::parse("[client]\nsize=1280x720\n[server]\nclipboard=false");
+        c.merge_view("[client]\nsize=auto\nreconnect=false\nhost=other\n[server]\nclipboard=true\n[peers]\nlocalhost=x");
+        assert_eq!(c.get("client", "size"), Some("auto"));
+        assert_eq!(c.get("client", "reconnect"), Some("false"));
+        assert_eq!(c.get("server", "clipboard"), Some("false"));
+        assert_eq!(c.get("client", "host"), None);
+        assert_eq!(c.get("peers", "localhost"), None);
+    }
 
     #[test]
     fn parse() {
