@@ -221,7 +221,8 @@ monitor. Arrange it in the server's display settings like any other monitor.
 | Ctrl+Alt+Shift+, | open settings |
 | Ctrl+Alt+Shift+M | switch between extended and mirror mode |
 | Ctrl+Alt+Shift+X | toggle fullscreen |
-| Ctrl+Alt+Shift+S | show frame rate, bitrate and round trip time |
+| Ctrl+Alt+Shift+S | toggle video and network statistics |
+| Ctrl+Alt+Shift+Z | toggle view-only mode |
 | Super+Esc | GNOME: give system shortcuts back to the local desktop |
 
 After a click in the video, GNOME may ask for permission to forward system
@@ -246,6 +247,22 @@ save the position. Grant input sharing through the local GNOME prompt.
   A minimized viewer keeps video paused while you work. Move back toward this
   PC or press **Ctrl+Alt+Shift+D** or **Super+Esc** to return.
   Use `--no-edge` to disable switching for one session.
+- Starting with 0.4.1 the first and last 48 logical pixels of the edge
+  (at most a quarter of its length each) stay local for GNOME hot corners
+  and window buttons. Uncheck **画面の隅では切り替えない** to use the entire edge.
+
+### View only
+
+Start with `tonari connect e14 --mirror --view-only` or press **Ctrl+Alt+Shift+Z**
+in the viewer to toggle without interrupting video. If controlling the other
+PC through an edge, first return with **Ctrl+Alt+Shift+D**.
+
+- View-only mode stops mouse and keyboard forwarding, screen-edge switching
+  and clipboard exchange in both directions. After restoring control, click
+  the video before typing.
+- It survives reconnects. Save **閲覧専用** in settings to keep the preference
+  for future sessions. This prevents accidental input on this client. It
+  does not restrict the permissions of paired devices on the host.
 
 ### Settings and clipboard
 
@@ -267,6 +284,10 @@ in fullscreen. Escape cancels changes.
 With both ends on 0.4.1 or later, open the gear → **映像と通信** and save
 changes without reconnecting. Older hosts still benefit from local reordering.
 
+- **Ctrl+Alt+Shift+S** shows frame rate, received bitrate, the latest control
+  round trip and the peak of up to 30 recent samples. Packet totals since
+  connection count gaps filled by reordering or retransmission (復旧) and
+  packets still missing at the deadline (欠落). A static screen can have a low fps.
 - Set a per-host bitrate cap, for example 5 or 8 Mbit/s on busy Wi-Fi.
   The server's limit always applies. Adaptive mode lowers the encoder target
   after sustained high round trips or repeated recovery requests, then raises
@@ -306,6 +327,8 @@ under `[client]` or `[server]`:
 | `[client] windowed`, `grab_shortcuts`, `stats` | false, true, false | |
 | `[client] reconnect`, `local_cursor` | true, false | `--no-reconnect` disables retries, `--local-cursor` displays the local pointer |
 | `[client] clipboard`, `[server] clipboard` | false, false | both ends must opt in |
+| `[client] view_only` | false | start in view-only mode |
+| `[client] protect_corners` | true | keep screen corners local |
 | `[client] edge_switch`, `edge_position` | false, auto | switch at the screen edge (auto, left, right, top, bottom) |
 | `[client] mirror` | false | request a mirror on connect |
 | `[server] allow_mirror` | false | let paired clients request a mirror |

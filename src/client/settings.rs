@@ -61,10 +61,12 @@ fn save(opts: &super::ConnectOptions) -> anyhow::Result<()> {
         .size
         .map_or_else(|| "auto".into(), |(w, h)| format!("{w}x{h}"));
     let text = format!(
-        "[client]\nsize = {size}\nmirror = {}\nedge_switch = {}\nedge_position = {}\nwindowed = {}\ngrab_shortcuts = {}\nlocal_cursor = {}\nclipboard = {}\nreconnect = {}\nstats = {}\nrepair = {}\nadaptive_bitrate = {}\nmax_bitrate = {}\n",
+        "[client]\nsize = {size}\nmirror = {}\nedge_switch = {}\nedge_position = {}\nprotect_corners = {}\nview_only = {}\nwindowed = {}\ngrab_shortcuts = {}\nlocal_cursor = {}\nclipboard = {}\nreconnect = {}\nstats = {}\nrepair = {}\nadaptive_bitrate = {}\nmax_bitrate = {}\n",
         opts.mirror,
         opts.edge,
         opts.side.map_or("auto", |s| s.name()),
+        opts.protect_corners,
+        opts.view_only,
         opts.windowed,
         opts.grab_shortcuts,
         opts.local_cursor,
@@ -242,6 +244,11 @@ pub(super) fn show(this: &Shared) {
         label("接続先の上限を超える値は使用しません。", "tonari-hint");
     }
     heading("入力と共有");
+    let view = check("閲覧専用（Ctrl+Alt+Shift+Z）", opts.view_only);
+    label(
+        "閲覧中はキー、マウス、画面端の移動、クリップボード共有を停止します。",
+        "tonari-hint",
+    );
     let edge = check("画面端から接続先の本体へ移動", opts.edge);
     let sides = [
         None,
@@ -258,10 +265,8 @@ pub(super) fn show(this: &Shared) {
         "この PC の下",
     ]);
     side.set_selected(sides.iter().position(|s| *s == opts.side).unwrap_or(0) as u32);
-    side.set_sensitive(opts.edge);
-    let side_toggle = side.clone();
-    edge.connect_toggled(move |b| side_toggle.set_sensitive(b.is_active()));
     list.append(&side);
+    let corners = check("画面の隅では切り替えない", opts.protect_corners);
     let status = if c.edge_ready {
         "有効です。反対の端か Ctrl+Alt+Shift+D で戻ります。"
     } else if connected && opts.edge && c.layout.is_none() {
@@ -290,6 +295,22 @@ pub(super) fn show(this: &Shared) {
         },
         "tonari-hint",
     );
+    for control in [&edge, &cursor, &grab, &clipboard] {
+        view.bind_property("active", control, "sensitive")
+            .invert_boolean()
+            .sync_create()
+            .build();
+    }
+    let direction = side.clone();
+    let protect = corners.clone();
+    let update = move |edge: &gtk4::CheckButton| {
+        let enabled = edge.is_sensitive() && edge.is_active();
+        direction.set_sensitive(enabled);
+        protect.set_sensitive(enabled);
+    };
+    update(&edge);
+    edge.connect_toggled(update.clone());
+    edge.connect_sensitive_notify(update);
     let weak = c.weak.clone();
     drop(c);
 
@@ -326,6 +347,8 @@ pub(super) fn show(this: &Shared) {
         next.repair = repair.is_active();
         next.mirror = mirror.is_active();
         next.edge = edge.is_active();
+        next.protect_corners = corners.is_active();
+        next.view_only = view.is_active();
         next.side = sides[side.selected() as usize];
         next.windowed = !full.is_active();
         next.stats = stats.is_active();
@@ -356,6 +379,7 @@ pub(super) fn show(this: &Shared) {
             c.stats.set_visible(next.stats);
             c.set_cursor_hidden(false);
             c.opts = next;
+            c.view_indicator.set_visible(view.is_active());
             if !c.opts.reconnect
                 && let Some(retry) = c.retry.take()
             {

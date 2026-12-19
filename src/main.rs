@@ -108,6 +108,9 @@ enum Command {
         /// Let the local desktop keep Super, Alt+Tab and other system shortcuts
         #[arg(long)]
         no_grab: bool,
+        /// Start in view-only mode (no input, edge switching or clipboard)
+        #[arg(long)]
+        view_only: bool,
         /// Share clipboard with a server that permits it
         #[arg(long, conflicts_with = "no_clipboard")]
         clipboard: bool,
@@ -129,7 +132,7 @@ enum Command {
         /// Request an extended monitor even when configured for mirror
         #[arg(long, conflicts_with = "mirror")]
         extend: bool,
-        /// Show frame rate, bitrate and round trip time
+        /// Show frame rate, bitrate, round trip time and packet recovery
         #[arg(long)]
         stats: bool,
     },
@@ -323,6 +326,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             refresh,
             windowed,
             no_grab,
+            view_only,
             clipboard,
             no_clipboard,
             no_reconnect,
@@ -370,6 +374,8 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                     n => n.clamp(500, 500_000),
                 },
                 side,
+                view_only: view_only || cfg.get_parsed("client", "view_only")?.unwrap_or(false),
+                protect_corners: cfg.get_parsed("client", "protect_corners")?.unwrap_or(true),
                 edge: !no_edge
                     && (edge.is_some()
                         || cfg.get_parsed("client", "edge_switch")?.unwrap_or(false)),

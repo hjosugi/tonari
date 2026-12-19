@@ -8,9 +8,10 @@ mod edge;
 mod settings;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::rc::{Rc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gstreamer::prelude::{ElementExt, PadExt};
 use gtk4::prelude::*;
@@ -31,6 +32,8 @@ pub struct ConnectOptions {
     pub max_kbps: u32,
     pub mirror: bool,
     pub edge: bool,
+    pub protect_corners: bool,
+    pub view_only: bool,
     pub side: Option<crate::proto::Side>,
     pub reconnect: bool,
     pub local_cursor: bool,
@@ -89,6 +92,10 @@ struct Client {
     picture: gtk4::Picture,
     status: gtk4::Label,
     stats: gtk4::Label,
+    stats_since: Instant,
+    round_trips: VecDeque<f64>,
+    view_indicator: gtk4::Label,
+    view_key_down: bool,
     link: Option<Link>,
     receiver: Option<Receiver>,
     stream: (u32, u32),
@@ -111,7 +118,7 @@ struct Client {
     host_max_kbps: u32,
     supports_repair: bool,
     layout: Option<edge::Target>,
-    edge_running: Option<(edge::Target, crate::proto::Side)>,
+    edge_running: Option<(edge::Target, crate::proto::Side, bool)>,
     quitting: bool,
     retry_delay: Duration,
     retry: Option<glib::SourceId>,
@@ -181,20 +188,33 @@ pub fn run(opts: ConnectOptions, host_ip: IpAddr, client_id: String) -> anyhow::
     // A second invocation for the same peer can change capture mode without
     // spawning a competing client. Never retarget an active input session.
     let mode = if opts.mirror { "mirror" } else { "extend" };
+    let view_only = opts.view_only;
     let endpoint = format!("{}:{}", opts.host, opts.port);
     let expected = endpoint.clone();
     app.connect_command_line(move |app, cmd| {
         let args = cmd.arguments();
-        if args.len() != 3 || args[1] != expected.as_str() {
+        if !(args.len() == 3 || (args.len() == 4 && args[3] == "view"))
+            || args[1] != expected.as_str()
+        {
             return glib::ExitCode::FAILURE;
         }
         if let Some(c) = state.borrow().as_ref() {
             let mirror = args[2] == "mirror";
+            // A second invocation can restrict input, never restore it silently.
+            let view = args.len() == 4 && !c.borrow().opts.view_only;
+            if view {
+                c.borrow_mut().set_view_only(true);
+            }
             if c.borrow().link.is_none() && c.borrow().retry.is_none() {
                 c.borrow_mut().opts.mirror = mirror;
                 Client::restart(c);
             } else if c.borrow().opts.mirror == mirror {
-                Client::toggle(c);
+                if view {
+                    let window = c.borrow().window.clone();
+                    window.present();
+                } else {
+                    Client::toggle(c);
+                }
             } else {
                 Client::switch_mode(c, mirror);
             }
@@ -204,8 +224,12 @@ pub fn run(opts: ConnectOptions, host_ip: IpAddr, client_id: String) -> anyhow::
         }
         glib::ExitCode::SUCCESS
     });
+    let mut args = vec!["tonari", &endpoint, mode];
+    if view_only {
+        args.push("view");
+    }
     anyhow::ensure!(
-        app.run_with_args(&["tonari", &endpoint, mode]) == glib::ExitCode::SUCCESS,
+        app.run_with_args(&args) == glib::ExitCode::SUCCESS,
         "close the other tonari window before connecting to a different host"
     );
     Ok(())
@@ -261,14 +285,26 @@ impl Client {
         stats.set_halign(gtk4::Align::Start);
         stats.set_valign(gtk4::Align::End);
         stats.set_can_target(false);
+        stats.set_wrap(true);
         stats.set_margin_start(16);
         stats.set_margin_bottom(16);
         stats.set_visible(opts.stats);
+
+        let view_indicator = gtk4::Label::new(Some("閲覧専用  ·  Ctrl+Alt+Shift+Z で解除"));
+        view_indicator.add_css_class("tonari-stats");
+        view_indicator.set_halign(gtk4::Align::Start);
+        view_indicator.set_valign(gtk4::Align::Start);
+        view_indicator.set_can_target(false);
+        view_indicator.set_margin_start(16);
+        view_indicator.set_margin_top(16);
+        view_indicator.set_wrap(true);
+        view_indicator.set_visible(opts.view_only);
 
         let overlay = gtk4::Overlay::new();
         overlay.set_child(Some(&offload));
         overlay.add_overlay(&status);
         overlay.add_overlay(&stats);
+        overlay.add_overlay(&view_indicator);
         window.set_child(Some(&overlay));
 
         let client = Rc::new_cyclic(|weak| {
@@ -281,6 +317,10 @@ impl Client {
                 picture: picture.clone(),
                 status,
                 stats,
+                stats_since: Instant::now(),
+                round_trips: VecDeque::new(),
+                view_indicator,
+                view_key_down: false,
                 link: None,
                 receiver: None,
                 stream: (w, h),
@@ -403,7 +443,7 @@ impl Client {
                 let Some(c) = weak.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
-                c.borrow().update_stats();
+                c.borrow_mut().update_stats();
                 glib::ControlFlow::Continue
             });
         }
@@ -567,6 +607,9 @@ impl Client {
                     });
                 }
                 c.receiver = Some(receiver);
+                c.round_trips.clear();
+                c.stats_since = Instant::now();
+                c.stats.set_text("");
                 c.host_max_kbps = max_kbps;
                 c.supports_repair = repair;
                 c.sync_video();
@@ -585,7 +628,7 @@ impl Client {
                 c.focus_changed();
                 c.retry_delay = Duration::from_millis(500);
                 c.set_status(None);
-                if c.opts.clipboard && !clipboard {
+                if !c.opts.view_only && c.opts.clipboard && !clipboard {
                     c.notice("接続先のクリップボード共有が無効です。設定をご確認ください");
                 }
                 log::info!("showing {}x{} {}", width, height, codec.name);
@@ -593,7 +636,13 @@ impl Client {
                     c.send(&Msg::Pause);
                 }
             }
-            LinkEvent::RoundTrip(_) => (),
+            LinkEvent::RoundTrip(ms) => {
+                let mut c = this.borrow_mut();
+                if c.round_trips.len() == 30 {
+                    c.round_trips.pop_front();
+                }
+                c.round_trips.push_back(ms);
+            }
             LinkEvent::Layout(side, width, height) => {
                 let mut c = this.borrow_mut();
                 if c.receiver.is_some() && !c.opts.mirror && c.opts.edge {
@@ -709,9 +758,22 @@ impl Client {
         self.focus_changed();
     }
 
+    fn set_view_only(&mut self, enabled: bool) {
+        self.opts.view_only = enabled;
+        self.view_indicator.set_visible(enabled);
+        self.sync_edge();
+        self.focus_changed();
+    }
+
     fn focus_changed(&mut self) {
-        let active =
-            self.window.is_active() && !self.hidden && !self.quitting && self.receiver.is_some();
+        if !self.window.is_active() {
+            self.view_key_down = false;
+        }
+        let active = !self.opts.view_only
+            && self.window.is_active()
+            && !self.hidden
+            && !self.quitting
+            && self.receiver.is_some();
         if !active {
             self.video_focus = false;
         }
@@ -822,7 +884,8 @@ impl Client {
         if self.on_peer {
             return (Stop, None);
         }
-        let ready = self.receiver.is_some() && !self.hidden && !self.quitting;
+        let ready =
+            !self.opts.view_only && self.receiver.is_some() && !self.hidden && !self.quitting;
         match event.event_type() {
             T::KeyPress | T::KeyRelease => {
                 let Some(k) = event.downcast_ref::<gdk::KeyEvent>() else {
@@ -832,6 +895,10 @@ impl Client {
                     return (Proceed, None);
                 };
                 let pressed = event.event_type() == T::KeyPress;
+                if code == inputmap::KEY_Z && self.view_key_down {
+                    self.view_key_down = pressed;
+                    return (Stop, None);
+                }
                 if pressed {
                     let m = k.modifier_state();
                     if let Some(h) = inputmap::hotkey(
@@ -840,6 +907,9 @@ impl Client {
                         m.contains(gdk::ModifierType::ALT_MASK),
                         m.contains(gdk::ModifierType::SHIFT_MASK),
                     ) {
+                        if h == Hotkey::ViewOnly {
+                            self.view_key_down = true;
+                        }
                         // Ctrl, Alt and Shift already reached the server.
                         self.release_remote();
                         return (Stop, Some(h));
@@ -986,6 +1056,14 @@ impl Client {
                 let mirror = !this.borrow().opts.mirror;
                 Self::switch_mode(this, mirror);
             }
+            Hotkey::ViewOnly => {
+                let mut c = this.borrow_mut();
+                let enabled = !c.opts.view_only;
+                c.set_view_only(enabled);
+                if !enabled {
+                    c.notice("操作を再開しました。キーを送るには映像をクリックします");
+                }
+            }
             Hotkey::Stats => {
                 let c = this.borrow();
                 c.stats.set_visible(!c.stats.is_visible());
@@ -1055,31 +1133,35 @@ impl Client {
         this.borrow_mut().receiver = None;
     }
 
-    fn update_stats(&self) {
-        if !self.stats.is_visible() {
-            if let Some(r) = &self.receiver {
-                r.take_stats();
-            }
-            return;
-        }
+    fn update_stats(&mut self) {
         let Some(r) = &self.receiver else {
             self.stats.set_text("映像なし");
             return;
         };
         let (frames, bytes) = r.take_stats();
-        let rtt = self
-            .link
-            .as_ref()
-            .and_then(Link::rtt_ms)
-            .map(|v| format!(" · RTT {v:.0} ms"))
-            .unwrap_or_default();
-        log::debug!("{frames} fps, {:.1} Mbit/s{rtt}", bytes as f64 * 8.0 / 1e6);
-        self.stats.set_text(&format!(
-            "{}x{} · {frames} fps · {:.1} Mbit/s{rtt}",
-            self.stream.0,
-            self.stream.1,
-            bytes as f64 * 8.0 / 1e6
+        let elapsed = self.stats_since.elapsed().as_secs_f64();
+        self.stats_since = Instant::now();
+        if !self.stats.is_visible() || elapsed <= 0. {
+            return;
+        }
+        let fps = frames as f64 / elapsed;
+        let mbps = bytes as f64 * 8.0 / elapsed / 1e6;
+        let mut text = format!(
+            "{}×{} · {fps:.0} fps · {mbps:.1} Mbit/s",
+            self.stream.0, self.stream.1
+        );
+        if let Some(rtt) = self.round_trips.back() {
+            let peak = self.round_trips.iter().copied().fold(0., f64::max);
+            text.push_str(&format!(
+                "\nRTT {rtt:.1} ms · 直近{}回の最大 {peak:.1} ms",
+                self.round_trips.len()
+            ));
+        }
+        let (recovered, missing) = r.packet_counts();
+        text.push_str(&format!(
+            "\n接続後のパケット  復旧 {recovered} · 欠落 {missing}"
         ));
+        self.stats.set_text(&text);
     }
 }
 

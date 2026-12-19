@@ -29,8 +29,15 @@ impl Client {
     pub(super) fn sync_edge(&mut self) {
         let wanted = self
             .layout
-            .filter(|_| self.opts.edge && !self.quitting && self.receiver.is_some())
-            .and_then(|target| self.opts.side.or(target.side).map(|side| (target, side)));
+            .filter(|_| {
+                self.opts.edge && !self.opts.view_only && !self.quitting && self.receiver.is_some()
+            })
+            .and_then(|target| {
+                self.opts
+                    .side
+                    .or(target.side)
+                    .map(|side| (target, side, self.opts.protect_corners))
+            });
         if self.edge_running == wanted {
             return;
         }
@@ -40,10 +47,10 @@ impl Client {
         self.leave_peer();
         self.edge_ready = false;
         self.edge_running = wanted;
-        if let Some((target, side)) = wanted {
+        if let Some((target, side, protect)) = wanted {
             let weak = self.weak.clone();
             self.edge_task = Some(glib::spawn_future_local(async move {
-                let result = capture(&weak, target, side).await;
+                let result = capture(&weak, target, side, protect).await;
                 if let Some(client) = weak.upgrade() {
                     let mut c = client.borrow_mut();
                     c.leave_peer();
@@ -147,11 +154,15 @@ struct Boundary {
 }
 
 impl Boundary {
-    fn segment(self) -> (i32, i32, i32, i32) {
-        let end = self.start + self.length - 1;
+    fn segment(self, protect: bool) -> (i32, i32, i32, i32) {
+        // Leave the compositor in charge of hot corners, even for clicks
+        // during the pressure timeout. Keep the original coordinate scale.
+        let margin = if protect { 48.min(self.length / 4) } else { 0 };
+        let start = self.start + margin;
+        let end = self.start + self.length - 1 - margin;
         match self.side {
-            Side::Left | Side::Right => (self.line, self.start, self.line, end),
-            Side::Top | Side::Bottom => (self.start, self.line, end, self.line),
+            Side::Left | Side::Right => (self.line, start, self.line, end),
+            Side::Top | Side::Bottom => (start, self.line, end, self.line),
         }
     }
     fn position(self, p: (f32, f32)) -> (f64, f64) {
@@ -260,7 +271,7 @@ impl Crossing {
     }
 }
 
-async fn capture(weak: &Owner, target: Target, side: Side) -> anyhow::Result<()> {
+async fn capture(weak: &Owner, target: Target, side: Side, protect: bool) -> anyhow::Result<()> {
     // A private D-Bus connection binds the session to this one client and
     // closes it even if the link disappears during the permission dialog.
     let portal = InputCapture::with_connection(ashpd::zbus::Connection::session().await?).await?;
@@ -328,7 +339,7 @@ async fn capture(weak: &Owner, target: Target, side: Side) -> anyhow::Result<()>
         .handshake_async_io("tonari", ei::handshake::ContextType::Receiver)
         .await?;
     let mut events = events.fuse();
-    let barrier = Barrier::new(BarrierID::new(1).unwrap(), border.segment());
+    let barrier = Barrier::new(BarrierID::new(1).unwrap(), border.segment(protect));
     let result = portal
         .set_pointer_barriers(&session, &[barrier], zones.zone_set(), Default::default())
         .await?
@@ -428,7 +439,7 @@ mod tests {
     #[test]
     fn leaving_a_screen_and_returning_preserves_height() {
         let mut s = start(Side::Left);
-        assert_eq!(s.border.segment(), (0, 0, 0, 799));
+        assert_eq!(s.border.segment(false), (0, 0, 0, 799));
         assert_eq!(s.point, (1., 0.5));
         assert!(!s.motion(-6., 0.));
         assert!(!s.active);
@@ -440,6 +451,29 @@ mod tests {
         assert_eq!(x, 3.);
         assert!((y - 440.).abs() < 1e-6);
     }
+    #[test]
+    fn protected_edges_keep_corners_local_and_preserve_scale() {
+        for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+            let mut b = start(side).border;
+            b.line = -100;
+            b.start = -400;
+            let vertical = matches!(side, Side::Left | Side::Right);
+            let segment = |a, z| {
+                if vertical {
+                    (-100, a, -100, z)
+                } else {
+                    (a, -100, z, -100)
+                }
+            };
+            assert_eq!(b.segment(false), segment(-400, 399));
+            assert_eq!(b.segment(true), segment(-352, 351));
+            let p = b.position((-352., -352.));
+            assert_eq!(if vertical { p.1 } else { p.0 }, 48. / 800.);
+            b.length = 64;
+            assert_eq!(b.segment(true), segment(-384, -353));
+        }
+    }
+
     #[test]
     fn all_edges_require_outward_motion_and_return_on_the_near_side() {
         for (side, x, y) in [

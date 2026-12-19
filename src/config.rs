@@ -78,6 +78,8 @@ impl Config {
                         | "windowed"
                         | "edge_switch"
                         | "edge_position"
+                        | "protect_corners"
+                        | "view_only"
                         | "grab_shortcuts"
                         | "local_cursor"
                         | "reconnect"
@@ -179,12 +181,14 @@ mod tests {
             Some(state_dir().as_path())
         );
         let mut c = Config::parse("[client]\nsize=1280x720\n[server]\nclipboard=false");
-        c.merge_view("[client]\nsize=auto\nreconnect=false\nrepair=false\nadaptive_bitrate=false\nmax_bitrate=8000\nhost=other\n[server]\nclipboard=true\n[peers]\nlocalhost=x");
+        c.merge_view("[client]\nsize=auto\nreconnect=false\nrepair=false\nadaptive_bitrate=false\nmax_bitrate=8000\nview_only=true\nprotect_corners=false\nhost=other\n[server]\nclipboard=true\n[peers]\nlocalhost=x");
         assert_eq!(c.get("client", "size"), Some("auto"));
         assert_eq!(c.get("client", "reconnect"), Some("false"));
         assert_eq!(c.get("client", "adaptive_bitrate"), Some("false"));
         assert_eq!(c.get("client", "repair"), Some("false"));
         assert_eq!(c.get("client", "max_bitrate"), Some("8000"));
+        assert_eq!(c.get("client", "view_only"), Some("true"));
+        assert_eq!(c.get("client", "protect_corners"), Some("false"));
         assert_eq!(c.get("server", "clipboard"), Some("false"));
         assert_eq!(c.get("client", "host"), None);
         assert_eq!(c.get("peers", "localhost"), None);

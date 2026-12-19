@@ -91,6 +91,7 @@ pub enum Hotkey {
     Quit,
     Fullscreen,
     Stats,
+    ViewOnly,
     Mirror,
     Settings,
 }
@@ -100,6 +101,7 @@ pub enum Hotkey {
 pub const KEY_Q: u32 = 16;
 pub const KEY_S: u32 = 31;
 pub const KEY_D: u32 = 32;
+pub const KEY_Z: u32 = 44;
 pub const KEY_X: u32 = 45;
 pub const KEY_M: u32 = 50;
 
@@ -111,6 +113,7 @@ pub fn hotkey(evdev_code: u32, ctrl: bool, alt: bool, shift: bool) -> Option<Hot
     match evdev_code {
         KEY_D => Some(Hotkey::Local),
         KEY_Q => Some(Hotkey::Quit),
+        KEY_Z => Some(Hotkey::ViewOnly),
         KEY_X => Some(Hotkey::Fullscreen),
         KEY_S => Some(Hotkey::Stats),
         KEY_M => Some(Hotkey::Mirror),
@@ -212,6 +215,8 @@ mod tests {
         assert_eq!(hotkey(KEY_M, true, true, true), Some(Hotkey::Mirror));
         assert_eq!(hotkey(KEY_D, true, true, true), Some(Hotkey::Local));
         assert_eq!(hotkey(KEY_Q, true, true, true), Some(Hotkey::Quit));
+        assert_eq!(hotkey(KEY_Z, true, true, true), Some(Hotkey::ViewOnly));
+        assert_eq!(hotkey(KEY_Z, true, false, true), None);
         assert_eq!(hotkey(KEY_X, true, true, true), Some(Hotkey::Fullscreen));
         assert_eq!(hotkey(KEY_D, true, true, false), None);
         assert_eq!(hotkey(30, true, true, true), None);

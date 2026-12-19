@@ -148,15 +148,42 @@ try:
     assert "key Escape" not in (work/"input.log").read_text()
     assert "key comma" not in (work/"input.log").read_text()
     print("settings shortcut and Escape stay local")
+    client.chord(29, 56, 42, 44)  # view only
+    before = (work/"input.log").read_bytes()
+    host.copy(b"host private")
+    assert client.paste("image/png") == png, "received clipboard in view-only mode"
+    client.copy(b"client private")
+    client.click(640, 360)
+    client.chord(29, 47)
+    client.chord(30)
+    assert host.paste() == b"host private", "pasted in view-only mode"
+    assert (work/"input.log").read_bytes() == before, "input escaped view-only mode"
+    client.chord(29, 56, 42, 44)
+    client.chord(30)
+    assert (work/"input.log").read_bytes() == before, "grabbed keys before click"
+    client.click(640, 360)
+    client.chord(30)
+    assert (work/"input.log").read_text().count("key a\n") == 2
+    print("view-only blocks keys, clicks and clipboard in both directions")
+    sp.run([*args_client, "--view-only"], env=client.env, timeout=5, check=True)
+    before = (work/"input.log").read_bytes()
+    client.click(640, 360)
+    client.chord(30)
+    assert (work/"input.log").read_bytes() == before
+    print("second invocation changed active session to view-only")
     server.terminate()
     server.wait(timeout=6)
     server = launch(args, host.env, "server.log")
     wait_for(lambda: (work/"gui.log").read_text().count("display caps:") >= 2)
+    client.click(640, 360)
+    client.chord(30)
+    assert (work/"input.log").read_bytes() == before, "lost view-only on reconnect"
     client.chord(29, 56, 42, 16)
     assert gui.wait(timeout=4) == 0
     for log in ["gui.log", "server.log"]:
         assert "new host selection" not in (work/log).read_text()
     print("automatic reconnect and exit OK")
+    client.copy(png, "image/png")
     off = [arg for arg in args_client if arg != "--clipboard"]
     gui = launch([*off, "--no-reconnect"], client.env, "off.log")
     wait_for(lambda: "display caps:" in (work/"off.log").read_text())

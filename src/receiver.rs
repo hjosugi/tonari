@@ -253,13 +253,22 @@ impl Receiver {
             .store(enabled, Ordering::Relaxed);
     }
 
+    pub fn packet_counts(&self) -> (u64, u64) {
+        let c = &self.counters;
+        (
+            c.repaired.load(Ordering::Relaxed),
+            c.missed.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn recovery_stats(&self) -> String {
+        let (repaired, missed) = self.packet_counts();
         let c = &self.counters;
         format!(
             "{} repair requests, {} packets recovered, {} missing, {} timer keyframes",
             c.requests.load(Ordering::Relaxed),
-            c.repaired.load(Ordering::Relaxed),
-            c.missed.load(Ordering::Relaxed),
+            repaired,
+            missed,
             c.idle_requests.load(Ordering::Relaxed)
         )
     }
