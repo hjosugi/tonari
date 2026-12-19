@@ -33,6 +33,7 @@ const LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
 const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(150);
 
 pub struct ServeOptions {
+    pub fec: bool,
     pub keep_awake: bool,
     pub mirror: bool,
     pub allow_mirror: bool,
@@ -54,6 +55,7 @@ struct Conn {
     sleep: Option<crate::power::Inhibitor>,
     edge: bool,
     repair: bool,
+    fec: bool,
     clipboard: Option<crate::clipboard::Host>,
     session: Option<Session>,
     inputs: u64,
@@ -81,10 +83,32 @@ impl Conn {
 struct Route {
     addr: Option<SocketAddr>,
     video: Sealer,
+    fec: Option<crate::fec::Encoder>,
     cache: Option<crate::repair::Cache>,
     last_packet: Instant,
     recovering: bool,
     failed: bool,
+}
+
+impl Route {
+    fn send(&mut self, rtp: &[u8], socket: &UdpSocket, addr: SocketAddr) -> anyhow::Result<()> {
+        let (packet, parity) = if let Some(fec) = &mut self.fec {
+            let (data, parity) = fec.encode(rtp)?;
+            (self.video.seal(&data)?, parity)
+        } else {
+            (self.video.seal(rtp)?, None)
+        };
+        self.last_packet = Instant::now();
+        self.recovering = false;
+        let _ = socket.send_to(&packet, addr);
+        if let Some(cache) = &mut self.cache {
+            cache.insert(packet, self.last_packet);
+        }
+        if let Some(parity) = parity {
+            let _ = socket.send_to(&self.video.seal(&parity)?, addr);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -379,6 +403,7 @@ impl Server {
                 sleep: None,
                 edge: false,
                 repair: false,
+                fec: false,
                 clipboard: None,
                 session: None,
                 inputs: 0,
@@ -665,6 +690,7 @@ impl Server {
         };
         let edge = conn.edge;
         let repair = conn.repair;
+        let fec = conn.fec;
         let Some(session) = conn.session.clone() else {
             return;
         };
@@ -679,6 +705,7 @@ impl Server {
             self.close_conn(other, "replaced by a new connection", false);
         }
         let route = Some(Route {
+            fec: fec.then(crate::fec::Encoder::default),
             cache: repair.then(crate::repair::Cache::default),
             addr: None,
             video,
@@ -823,6 +850,8 @@ impl Server {
             return;
         }
         let settings = SenderSettings {
+            // The payloader survives reconnects, including client upgrades.
+            fec: self.opts.fec,
             codec: self.opts.codec,
             bitrate_kbps: self.opts.bitrate_kbps,
             fps: d.refresh,
@@ -849,19 +878,9 @@ impl Server {
                 let mut guard = route.lock().ok()?;
                 let r = guard.as_mut()?;
                 let addr = r.addr?;
-                match r.video.seal(&data) {
-                    Ok(packet) => {
-                        r.last_packet = Instant::now();
-                        r.recovering = false;
-                        let _ = socket.send_to(&packet, addr);
-                        if let Some(cache) = &mut r.cache {
-                            cache.insert(packet, r.last_packet);
-                        }
-                    }
-                    Err(_) => {
-                        r.failed = true;
-                        r.addr = None;
-                    }
+                if r.send(&data, &socket, addr).is_err() {
+                    r.failed = true;
+                    r.addr = None;
                 }
                 None
             });
@@ -978,6 +997,7 @@ impl Server {
                 0
             },
             repair: conn.repair,
+            fec: conn.fec,
             cursor: true,
             input_only: d.mirror || d.vm.as_ref().and_then(Monitor::physical).is_some(),
             clipboard: self.opts.clipboard,
@@ -1057,6 +1077,7 @@ impl Server {
                 hz,
                 id: client_id,
                 repair,
+                fec,
                 mirror,
                 edge,
             } => {
@@ -1103,6 +1124,7 @@ impl Server {
                         // A different trusted device cannot claim this display by copying the id.
                         let cid = format!("{pin}/{client_id}");
                         conn.repair = repair;
+                        conn.fec = self.opts.fec && fec;
                         conn.edge = edge && self.opts.allow_mirror && primary.is_none();
                         conn.punch_key = Some(punch);
                         log::info!(

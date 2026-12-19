@@ -29,6 +29,7 @@ pub enum LinkEvent {
         input_only: bool,
         max_kbps: u32,
         repair: bool,
+        fec: bool,
         clipboard: bool,
         cursor: bool,
         codec: String,
@@ -345,6 +346,7 @@ impl Link {
                         mirror: i.hello.mirror,
                         edge: i.hello.edge,
                         repair: true,
+                        fec: true,
                         w: i.hello.width,
                         h: i.hello.height,
                         hz: i.hello.refresh,
@@ -361,6 +363,7 @@ impl Link {
             Msg::Ready {
                 max_kbps,
                 repair,
+                fec,
                 input_only,
                 clipboard,
                 cursor,
@@ -391,6 +394,7 @@ impl Link {
                     Ok(udp) => events.push(LinkEvent::Ready {
                         max_kbps,
                         repair,
+                        fec,
                         input_only,
                         mirror,
                         clipboard,

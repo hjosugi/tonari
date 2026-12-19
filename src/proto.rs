@@ -59,6 +59,8 @@ pub enum Msg {
         #[serde(default)]
         repair: bool,
         #[serde(default)]
+        fec: bool,
+        #[serde(default)]
         mirror: bool,
     },
     /// Absolute pointer position in stream pixels.
@@ -127,6 +129,8 @@ pub enum Msg {
         max_kbps: u32,
         #[serde(default)]
         repair: bool,
+        #[serde(default)]
+        fec: bool,
         #[serde(default)]
         mirror: bool,
     },
@@ -349,6 +353,7 @@ mod tests {
                 id: "abc".into(),
                 edge: true,
                 repair: true,
+                fec: true,
                 mirror: true,
             },
             Msg::Motion { x: 1.5, y: 2.0 },
@@ -379,6 +384,7 @@ mod tests {
                 input_only: true,
                 max_kbps: 10_000,
                 repair: true,
+                fec: true,
                 mirror: true,
                 w: 1920,
                 h: 1080,
@@ -442,6 +448,7 @@ mod tests {
                 id: String::new(),
                 edge: false,
                 repair: false,
+                fec: false,
                 mirror: false
             }]
         );

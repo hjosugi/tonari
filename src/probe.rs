@@ -27,6 +27,7 @@ pub struct ProbeOptions {
     pub size: (u32, u32),
     pub refresh: f64,
     pub seconds: u64,
+    pub drop_every: Option<u32>,
     pub snapshot: Option<std::path::PathBuf>,
     pub input_test: bool,
     pub keep: bool,
@@ -76,6 +77,7 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
     let link = Link::connect(&opts.tls, host_ip, opts.port, hello, move |ev| match ev {
         LinkEvent::Ready {
             repair,
+            fec,
             codec,
             width,
             height,
@@ -89,6 +91,7 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
                 "ready after {} ms: {width}x{height} {codec}",
                 s.ready_at.unwrap().as_millis()
             );
+            println!("video FEC: {}", if fec { "on" } else { "off" });
             if let Some(link) = &s.link {
                 println!("key exchange: {}", link.key_exchange());
             }
@@ -106,7 +109,12 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
                 "fakesink name=sink sync=false"
             };
             let st2 = Rc::downgrade(&st);
-            let receiver = Receiver::new(codec, &udp, video, repair, sink, move |ev| {
+            let mut stream = crate::repair::Stream::new(video, repair, fec);
+            if let Some(n) = o.drop_every {
+                println!("simulating loss of every {n}th UDP datagram");
+                stream.simulate_loss(n);
+            }
+            let receiver = Receiver::new(codec, &udp, stream, sink, move |ev| {
                 let Some(s) = st2.upgrade() else { return };
                 match ev {
                     ReceiverEvent::Repair { first, count } => {

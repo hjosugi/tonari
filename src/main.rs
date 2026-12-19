@@ -7,6 +7,7 @@ mod clipboard;
 mod config;
 mod crypto;
 mod doctor;
+mod fec;
 mod fips;
 mod geometry;
 mod inputmap;
@@ -72,6 +73,9 @@ enum Command {
         /// Maximum video bitrate in kbit/s
         #[arg(long)]
         bitrate: Option<u32>,
+        /// Protect groups of RTP packets with parity when supported by the client
+        #[arg(long)]
+        fec: bool,
         /// Keep a fixed bitrate even when latency or packet loss increases
         #[arg(long)]
         fixed_bitrate: bool,
@@ -154,6 +158,9 @@ enum Command {
         refresh: f64,
         #[arg(long, default_value_t = 5)]
         seconds: u64,
+        /// Simulate loss by dropping every Nth incoming video datagram (N >= 2)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(2..))]
+        drop_every: Option<u32>,
         /// Save the last frame as PNG
         #[arg(long)]
         snapshot: Option<PathBuf>,
@@ -266,6 +273,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             allow,
             bitrate,
             fixed_bitrate,
+            fec,
             codec,
             target_usage,
             grace,
@@ -288,6 +296,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             }
             networks.extend(allow);
             let opts = server::ServeOptions {
+                fec: fec || cfg.get_parsed("server", "fec")?.unwrap_or(false),
                 keep_awake: !allow_sleep && cfg.get_parsed("server", "keep_awake")?.unwrap_or(true),
                 allow_mirror: allow_mirror
                     || cfg.get_parsed("server", "allow_mirror")?.unwrap_or(false),
@@ -413,6 +422,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             size,
             refresh,
             seconds,
+            drop_every,
             snapshot,
             input_test,
             keep,
@@ -430,6 +440,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                 size,
                 refresh,
                 seconds: seconds.max(1),
+                drop_every,
                 snapshot,
                 input_test,
                 keep,

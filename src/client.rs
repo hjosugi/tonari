@@ -549,6 +549,7 @@ impl Client {
             LinkEvent::Ready {
                 max_kbps,
                 repair,
+                fec,
                 input_only,
                 mirror,
                 clipboard,
@@ -570,8 +571,7 @@ impl Client {
                 let receiver = Receiver::new(
                     codec,
                     &udp,
-                    video,
-                    repair,
+                    crate::repair::Stream::new(video, repair, fec),
                     "gtk4paintablesink name=sink sync=false",
                     move |ev| {
                         let Some(c) = weak.upgrade() else { return };

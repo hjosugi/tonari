@@ -1,6 +1,7 @@
 //! Recover small gaps without buffering an in-order video stream.
-//! The sequence number is the authenticated datagram counter, not the
-//! wrapping RTP sequence. It starts at 1 and belongs to one video key.
+//! Media sequence starts at one per connection. It is the authenticated
+//! datagram counter on legacy streams. FEC streams carry it inside the
+//! sealed payload so a lost parity packet never triggers retransmission.
 use std::collections::VecDeque;
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
@@ -23,12 +24,16 @@ fn sequence(wire: &[u8]) -> u32 {
 
 #[derive(Default)]
 pub struct Cache {
+    last_media: u32,
     packets: VecDeque<(Instant, Vec<u8>)>,
     last_request: Option<Instant>,
 }
 
 impl Cache {
     pub fn insert(&mut self, packet: Vec<u8>, now: Instant) {
+        // Exactly one insert per sealed media packet, including failed UDP
+        // sends. The sealer rejects counter overflow before insertion.
+        self.last_media += 1;
         if self.packets.len() == WINDOW {
             self.packets.pop_front();
         }
@@ -47,14 +52,14 @@ impl Cache {
         self.last_request = Some(now);
         // Never re-encrypt a packet or send a second copy twice. Keep empty
         // slots in the queue so that it still tracks the last WINDOW sends.
-        for (at, packet) in self.packets.iter_mut().rev() {
+        for (offset, (at, packet)) in self.packets.iter_mut().rev().enumerate() {
             if now.duration_since(*at) > MAX_AGE {
                 break;
             }
             if packet.is_empty() {
                 continue;
             }
-            let seq = sequence(packet);
+            let seq = self.last_media - offset as u32;
             if seq < first {
                 break;
             }
@@ -67,28 +72,62 @@ impl Cache {
 }
 
 pub struct Stream {
+    // Probe only. Count arrivals here to include parity and read-ahead.
+    loss: Option<SimulatedLoss>,
     video: Opener,
+    fec: Option<Box<crate::fec::Decoder>>,
     last: u32,
     repair: bool,
     last_request: Option<Instant>,
 }
 
+struct SimulatedLoss {
+    every: u64,
+    received: u64,
+}
+
 impl Stream {
-    pub fn new(video: Opener, repair: bool) -> Self {
+    pub fn new(video: Opener, repair: bool, fec: bool) -> Self {
         Self {
+            loss: None,
             video,
+            fec: fec.then(Box::default),
             last: 0,
             repair,
             last_request: None,
         }
     }
 
-    fn authenticate(&mut self, wire: &[u8]) -> Option<(u32, Vec<u8>)> {
+    pub fn supports_repair(&self) -> bool {
+        self.repair
+    }
+
+    pub fn simulate_loss(&mut self, every: u32) {
+        self.loss = Some(SimulatedLoss {
+            every: u64::from(every),
+            received: 0,
+        });
+    }
+
+    pub fn simulated_drops(&self) -> Option<u64> {
+        self.loss.as_ref().map(|loss| loss.received / loss.every)
+    }
+
+    fn authenticate(&mut self, wire: &[u8]) -> Option<(u32, Vec<u8>, bool)> {
+        if let Some(loss) = &mut self.loss {
+            loss.received += 1;
+            if loss.received.is_multiple_of(loss.every) {
+                return None;
+            }
+        }
         let packet = self.video.open(wire)?;
         let seq = sequence(wire);
+        if let Some(fec) = &mut self.fec {
+            return fec.decode(&packet, seq, self.last);
+        }
         // A missing packet can arrive after we've abandoned its frame.
         // Letting it through would create another decoder discontinuity.
-        (seq > self.last).then_some((seq, packet))
+        (seq > self.last).then_some((seq, packet, false))
     }
 
     /// udpsrc is synchronously inside its source pad probe here. Only this
@@ -99,7 +138,8 @@ impl Stream {
         udp: &UdpSocket,
         request: impl FnOnce(u32, u8) -> bool,
     ) -> Option<Batch> {
-        let (seq, packet) = self.authenticate(wire)?;
+        let (seq, packet, parity) = self.authenticate(wire)?;
+        let mut fec_recovered = u32::from(parity);
         let first = self.last + 1;
         let gap = seq - first;
         if gap == 0 || gap > u32::from(MAX_GAP) {
@@ -107,7 +147,8 @@ impl Stream {
             return Some(Batch {
                 earlier: Vec::new(),
                 packet,
-                recovered: 0,
+                recovered: fec_recovered,
+                fec_recovered,
                 missed: gap,
             });
         }
@@ -121,13 +162,14 @@ impl Stream {
         // Allow already queued packets to close a small reorder without a
         // control round trip. The entire repair still has a single deadline.
         let mut deadline = start
-            + if request.is_some() {
+            + if request.is_some() && (self.fec.is_none() || gap > 1) {
                 Duration::from_micros(500)
             } else {
                 REORDER_WAIT
             };
         let mut packets = vec![(seq, packet)];
         let mut missing = gap;
+        let mut recovered = fec_recovered;
         let mut buf = [0; 1233]; // One extra byte rejects oversized, truncated UDP.
         // Bound both the work and the wait. Never restart the timer on arrival.
         for _ in 1..WINDOW {
@@ -145,12 +187,18 @@ impl Stream {
                 continue;
             }
             let Ok(len) = udp.recv(&mut buf) else { break };
-            let Some((n, data)) = self.authenticate(&buf[..len]) else {
+            let Some((n, data, parity)) = self.authenticate(&buf[..len]) else {
                 continue;
             };
+            // A reordered original can follow reconstruction in this batch.
+            if self.fec.is_some() && packets.iter().any(|(seen, _)| *seen == n) {
+                continue;
+            }
             packets.push((n, data));
+            fec_recovered += u32::from(parity);
+            recovered += u32::from(n < seq || parity);
             if n < seq {
-                missing -= 1; // Opener already rejected duplicates.
+                missing -= 1;
                 if missing == 0 {
                     break;
                 }
@@ -163,7 +211,8 @@ impl Stream {
         let (end, packet) = packets.pop().unwrap();
         self.last = end;
         Some(Batch {
-            recovered: gap - missing,
+            recovered,
+            fec_recovered,
             missed: end - first - packets.len() as u32,
             earlier: packets.into_iter().map(|(_, bytes)| bytes).collect(),
             packet,
@@ -175,6 +224,7 @@ pub struct Batch {
     pub earlier: Vec<Vec<u8>>,
     pub packet: Vec<u8>,
     pub recovered: u32,
+    pub fec_recovered: u32,
     pub missed: u32,
 }
 
@@ -192,7 +242,7 @@ mod tests {
     #[test]
     fn restore_a_burst_and_reject_late_duplicates() {
         let (mut tx, rx) = test_video_pair();
-        let mut stream = Stream::new(rx, true);
+        let mut stream = Stream::new(rx, true, false);
         let mut cache = Cache::default();
         let socket = socket();
         let dest = socket.local_addr().unwrap();
@@ -227,7 +277,7 @@ mod tests {
     #[test]
     fn reorder_works_with_a_legacy_host_and_ignores_bad_data() {
         let (mut tx, rx) = test_video_pair();
-        let mut stream = Stream::new(rx, false);
+        let mut stream = Stream::new(rx, false, false);
         let socket = socket();
         let dest = socket.local_addr().unwrap();
         let first = tx.seal(&[1]).unwrap();
@@ -247,7 +297,7 @@ mod tests {
     #[test]
     fn expired_holes_do_not_reopen_and_invalid_packets_never_request_repair() {
         let (mut tx, rx) = test_video_pair();
-        let mut stream = Stream::new(rx, true);
+        let mut stream = Stream::new(rx, true, false);
         let udp = socket();
         let late = tx.seal(&[0]).unwrap();
         let next = tx.seal(&[1]).unwrap();
@@ -285,5 +335,110 @@ mod tests {
         assert_eq!(sent, 1);
         cache.resend(2, 1, now + 2 * COOLDOWN, never);
         cache.resend(3, 1, now + MAX_AGE + COOLDOWN, never);
+    }
+
+    fn protected_frame(
+        tx: &mut crate::crypto::Sealer,
+        enc: &mut crate::fec::Encoder,
+    ) -> Vec<Vec<u8>> {
+        let mut wires = vec![];
+        for n in 1..=4 {
+            let mut rtp = vec![0; 100 + n];
+            rtp[0] = 0x80;
+            rtp[1] = if n == 4 { 0xe0 } else { 0x60 };
+            rtp[3] = n as u8;
+            let (data, parity) = enc.encode(&rtp).unwrap();
+            wires.push(tx.seal(&data).unwrap());
+            if let Some(p) = parity {
+                wires.push(tx.seal(&p).unwrap());
+            }
+        }
+        wires
+    }
+
+    #[test]
+    fn parity_restores_first_or_last_without_a_round_trip() {
+        let (mut tx, rx) = test_video_pair();
+        let mut stream = Stream::new(rx, true, true);
+        let mut enc = crate::fec::Encoder::default();
+        let udp = socket();
+        let never = |_, _| panic!("unexpected repair");
+        let packets = protected_frame(&mut tx, &mut enc);
+        for p in &packets[2..] {
+            udp.send_to(p, udp.local_addr().unwrap()).unwrap();
+        }
+        let batch = stream.receive(&packets[1], &udp, never).unwrap();
+        assert_eq!(
+            (batch.recovered, batch.fec_recovered, batch.missed),
+            (1, 1, 0)
+        );
+        assert_eq!(
+            batch.earlier.iter().map(|p| p[3]).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(batch.packet[3], 4);
+        assert!(stream.receive(&packets[0], &udp, never).is_none());
+        let p = protected_frame(&mut tx, &mut enc);
+        for wire in &p[..3] {
+            assert_eq!(stream.receive(wire, &udp, never).unwrap().missed, 0);
+        }
+        let mut corrupt = p[4].clone();
+        corrupt[18] ^= 1;
+        assert!(stream.receive(&corrupt, &udp, never).is_none());
+        let batch = stream.receive(&p[4], &udp, never).unwrap();
+        assert_eq!(
+            (batch.packet[3], batch.fec_recovered, batch.missed),
+            (4, 1, 0)
+        );
+        assert!(stream.receive(&p[4], &udp, never).is_none());
+    }
+
+    #[test]
+    fn lost_parity_does_not_shift_repair_requests() {
+        let (mut tx, rx) = test_video_pair();
+        let mut stream = Stream::new(rx, true, true);
+        let mut enc = crate::fec::Encoder::default();
+        let udp = socket();
+        let mut cache = Cache::default();
+        let first = protected_frame(&mut tx, &mut enc);
+        for p in &first[..4] {
+            cache.insert(p.clone(), Instant::now());
+            assert_eq!(
+                stream
+                    .receive(p, &udp, |_, _| unreachable!())
+                    .unwrap()
+                    .missed,
+                0
+            );
+        }
+        let second = protected_frame(&mut tx, &mut enc);
+        for p in &second[..4] {
+            cache.insert(p.clone(), Instant::now());
+        }
+        assert_eq!(
+            stream
+                .receive(&second[0], &udp, |_, _| unreachable!())
+                .unwrap()
+                .missed,
+            0
+        );
+        udp.send_to(&second[4], udp.local_addr().unwrap()).unwrap();
+        let batch = stream
+            .receive(&second[3], &udp, |first, count| {
+                assert_eq!((first, count), (6, 2));
+                cache.resend(first, count, Instant::now(), |p| {
+                    udp.send_to(p, udp.local_addr().unwrap()).unwrap();
+                });
+                true
+            })
+            .unwrap();
+        assert_eq!(
+            (batch.recovered, batch.fec_recovered, batch.missed),
+            (2, 0, 0)
+        );
+        assert_eq!(
+            batch.earlier.iter().map(|p| p[3]).collect::<Vec<_>>(),
+            [2, 3]
+        );
     }
 }

@@ -5,6 +5,10 @@
 #   scripts/e2e.sh [path/to/tonari]
 #
 #   TONARI_E2E_MIRROR=1 scripts/e2e.sh   # share an existing 1080p output at 720p
+#   TONARI_E2E_SLEEP=1 scripts/e2e.sh    # require a working logind sleep inhibitor
+#   TONARI_E2E_SLEEP=0 scripts/e2e.sh    # verify the server opt-out
+#   TONARI_E2E_SLEEP=fail scripts/e2e.sh # simulate an unavailable system bus
+#   TONARI_E2E_FEC=1 TONARI_E2E_DROP_EVERY=100 scripts/e2e.sh
 #
 # Needs mutter and a VA-API capable GPU. Build first:
 #   cargo build --release --bins --examples
@@ -35,6 +39,12 @@ if [[ ${TONARI_E2E_MIRROR:-0} == 1 ]]; then
     server_args=(--allow-mirror)
     client_args=(--mirror)
 fi
+if [[ ${TONARI_E2E_FEC:-0} == 1 ]]; then
+    server_args+=(--fec)
+fi
+if [[ ${TONARI_E2E_SLEEP:-} == 0 ]]; then
+    server_args+=(--allow-sleep)
+fi
 mutter "${outputs[@]}" --headless --wayland --no-x11 --wayland-display="$WAYLAND_DISPLAY" >"$WORK/mutter.log" 2>&1 &
 for _ in $(seq 50); do
     gdbus introspect --session --dest org.gnome.Mutter.RemoteDesktop --object-path /org/gnome/Mutter/RemoteDesktop >/dev/null 2>&1 && break
@@ -48,7 +58,13 @@ server_pin=$(XDG_CONFIG_HOME="$WORK/server" "$TONARI" identity)
 printf '[peers]\n127.0.0.1 = %s\n' "$server_pin" > "$WORK/client/tonari/config"
 printf '[server]\naudit = file\nclients = %s\n' "$client_pin" > "$WORK/server/tonari/config"
 
-XDG_CONFIG_HOME="$WORK/server" GST_DEBUG=${TONARI_E2E_GST_DEBUG:-1} "$TONARI" -vv serve "${server_args[@]}" --listen 127.0.0.1 --allow 127.0.0.1 --port "$PORT" --grace 30 >"$WORK/server.log" 2>&1 &
+(
+    if [[ ${TONARI_E2E_SLEEP:-} == fail ]]; then
+        export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$WORK/no-system-bus"
+    fi
+    export XDG_CONFIG_HOME="$WORK/server" GST_DEBUG=${TONARI_E2E_GST_DEBUG:-1}
+    exec "$TONARI" -vv serve "${server_args[@]}" --listen 127.0.0.1 --allow 127.0.0.1 --port "$PORT" --grace 30
+) >"$WORK/server.log" 2>&1 &
 sleep 0.5
 
 echo "== reject an unpaired client before creating a monitor"
@@ -95,6 +111,9 @@ echo "== 4. latency: an app that paints the clock on every frame"
 GDK_BACKEND=wayland "$LOGGER" "$WORK/clock.log" --clock >"$WORK/clock.out" 2>&1 &
 for _ in $(seq 50); do grep -q ready "$WORK/clock.log" 2>/dev/null && break; sleep 0.1; done
 sleep 1
+if [[ -n ${TONARI_E2E_DROP_EVERY:-} ]]; then
+    client_args+=(--drop-every "$TONARI_E2E_DROP_EVERY")
+fi
 "$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --size 1280x720 --seconds "${TONARI_E2E_SECONDS:-5}" --latency | tee "$WORK/latency.txt"
 sleep 0.5
 
@@ -108,7 +127,24 @@ done
 grep -q "scroll" "$WORK/input.log" || { echo "FAIL: no scroll"; fail=1; }
 [ -s "$WORK/frame.png" ] || { echo "FAIL: no frame saved"; fail=1; }
 if ! grep -q "^latency (" "$WORK/latency.txt"; then echo "FAIL: no latency samples"; fail=1; fi
+if [[ ${TONARI_E2E_FEC:-0} == 1 ]]; then
+    grep -qx "video FEC: on" "$WORK/latency.txt" || { echo "FAIL: no FEC negotiation"; fail=1; }
+    if [[ -n ${TONARI_E2E_DROP_EVERY:-} ]]; then
+        grep -Eq "[(][1-9][0-9]* via FEC" "$WORK/latency.txt" || { echo "FAIL: no FEC recovery"; fail=1; }
+    fi
+fi
 audit="$WORK/state/tonari/audit.jsonl"
+case ${TONARI_E2E_SLEEP:-} in
+    1) mode=on ;;
+    0) mode=off ;;
+    fail) mode=fail ;;
+    "") mode= ;;
+    *) echo "invalid TONARI_E2E_SLEEP"; exit 2 ;;
+esac
+if [[ -n $mode ]]; then
+    awk -v mode="$mode" -f "$(dirname "$0")/check-sleep.awk" "$audit" ||
+        { echo "FAIL: unexpected sleep events"; fail=1; }
+fi
 events=(monitor_create monitor_remove)
 if ((${#outputs[@]})); then
     events=(mirror_start mirror_stop)

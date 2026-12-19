@@ -25,7 +25,9 @@ pub struct Counters {
     last_frame_us: AtomicU64,
     last_packet_us: AtomicU64,
     last_request_us: AtomicU64,
+    simulated: AtomicU64,
     repaired: AtomicU64,
+    fec_recovered: AtomicU64,
     missed: AtomicU64,
     requests: AtomicU64,
     request_enabled: AtomicBool,
@@ -64,8 +66,7 @@ impl Receiver {
     pub fn new(
         codec: Codec,
         udp: &UdpSocket,
-        video: crate::crypto::Opener,
-        repair: bool,
+        stream: crate::repair::Stream,
         sink: &str,
         on_event: impl Fn(ReceiverEvent) + 'static,
     ) -> anyhow::Result<Receiver> {
@@ -81,7 +82,9 @@ impl Receiver {
         src.set_property("socket", gio::Socket::from_fd(fd)?);
 
         let counters = Arc::new(Counters::default());
-        counters.request_enabled.store(repair, Ordering::Relaxed);
+        counters
+            .request_enabled
+            .store(stream.supports_repair(), Ordering::Relaxed);
         let (tx, rx) = async_channel::bounded::<ReceiverEvent>(16);
         let dispatch = glib::spawn_future_local(async move {
             while let Ok(ev) = rx.recv().await {
@@ -89,7 +92,7 @@ impl Receiver {
             }
         });
 
-        let stream = std::sync::Mutex::new(crate::repair::Stream::new(video, repair));
+        let stream = std::sync::Mutex::new(stream);
         let socket = udp.try_clone()?;
         let c = counters.clone();
         let feedback = tx.clone();
@@ -104,7 +107,8 @@ impl Receiver {
                     // Nothing reaches the RTP parser until it has been authenticated,
                     // including packets read ahead while filling a sequence gap.
                     let batch = buf.map_readable().ok().and_then(|wire| {
-                        stream.lock().ok()?.receive(&wire, &socket, |first, count| {
+                        let mut stream = stream.lock().ok()?;
+                        let result = stream.receive(&wire, &socket, |first, count| {
                             if !c.request_enabled.load(Ordering::Relaxed) {
                                 return false;
                             }
@@ -115,7 +119,11 @@ impl Receiver {
                                 c.requests.fetch_add(1, Ordering::Relaxed);
                             }
                             sent
-                        })
+                        });
+                        if let Some(count) = stream.simulated_drops() {
+                            c.simulated.store(count, Ordering::Relaxed);
+                        }
+                        result
                     });
                     let Some(batch) = batch else {
                         return gst::PadProbeReturn::Drop;
@@ -125,6 +133,10 @@ impl Receiver {
                     if batch.recovered > 0 {
                         c.repaired
                             .fetch_add(batch.recovered.into(), Ordering::Relaxed);
+                    }
+                    if batch.fec_recovered > 0 {
+                        c.fec_recovered
+                            .fetch_add(batch.fec_recovered.into(), Ordering::Relaxed);
                     }
                     if batch.missed > 0 {
                         c.missed.fetch_add(batch.missed.into(), Ordering::Relaxed);
@@ -265,11 +277,13 @@ impl Receiver {
         let (repaired, missed) = self.packet_counts();
         let c = &self.counters;
         format!(
-            "{} repair requests, {} packets recovered, {} missing, {} timer keyframes",
+            "{} repair requests, {} packets recovered ({} via FEC), {} missing, {} timer keyframes, {} simulated drops",
             c.requests.load(Ordering::Relaxed),
             repaired,
+            c.fec_recovered.load(Ordering::Relaxed),
             missed,
-            c.idle_requests.load(Ordering::Relaxed)
+            c.idle_requests.load(Ordering::Relaxed),
+            c.simulated.load(Ordering::Relaxed)
         )
     }
 

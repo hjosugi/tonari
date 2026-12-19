@@ -167,6 +167,7 @@ pub fn cpb_kbit(bitrate_kbps: u32, fps: f64) -> u32 {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SenderSettings {
+    pub fec: bool,
     pub codec: Codec,
     pub bitrate_kbps: u32,
     pub fps: f64,
@@ -207,7 +208,7 @@ pub fn sender_description(node_id: u32, s: &SenderSettings) -> String {
         parse = c.parser,
         pay = c.payloader,
         pt = RTP_PT,
-        mtu = RTP_MTU,
+        mtu = if s.fec { crate::fec::MTU } else { RTP_MTU },
     )
 }
 
@@ -299,6 +300,7 @@ mod tests {
             42,
             &SenderSettings {
                 codec: H264,
+                fec: false,
                 bitrate_kbps: 20000,
                 fps: 60.0,
                 target_usage: 6,
@@ -326,6 +328,7 @@ mod tests {
             1,
             &SenderSettings {
                 codec: H265,
+                fec: true,
                 bitrate_kbps: 10000,
                 fps: 60.0,
                 target_usage: 6,
@@ -335,6 +338,7 @@ mod tests {
         );
         assert!(
             d.contains("width=1280,height=720")
+                && d.contains("mtu=1189")
                 && d.contains("vah265enc")
                 && d.contains("rtph265pay")
                 && !d.contains("aggregate-mode")
