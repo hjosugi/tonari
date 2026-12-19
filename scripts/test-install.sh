@@ -13,12 +13,20 @@ mkdir -p "$work/tools" "$work/pkg" "$HOME"
 cp "$exe" "$work/pkg/tonari"
 tar -C "$work/pkg" -czf "$work/test.tar.gz" .
 sha256sum "$work/test.tar.gz" > "$work/test.sha256"
+export TEST_ARCH
+TEST_ARCH=$(uname -m)
+cat > "$work/tools/uname" <<'SH'
+#!/bin/sh
+if [ "$*" = -m ]; then echo "$TEST_ARCH"; else exec /usr/bin/uname "$@"; fi
+SH
 cat > "$work/tools/curl" <<'SH'
 #!/bin/sh
 set -eu
+echo "$2" >> "$FIXTURE/urls"
+url="https://github.com/hjosugi/tonari/releases/latest/download/tonari-$TEST_ARCH-linux.tar.gz"
 case "$2" in
-    *.sha256) cp "$FIXTURE/test.sha256" "$4" ;;
-    *.tar.gz) cp "$FIXTURE/test.tar.gz" "$4" ;;
+    "$url.sha256") cp "$FIXTURE/test.sha256" "$4" ;;
+    "$url") cp "$FIXTURE/test.tar.gz" "$4" ;;
     *) exit 1 ;;
 esac
 SH
@@ -36,7 +44,13 @@ state=$XDG_STATE_HOME/tonari
 unit=$XDG_CONFIG_HOME/systemd/user/tonari.service
 entry=$XDG_DATA_HOME/applications/io.github.hjosugi.tonari.desktop
 
-./install.sh client >/dev/null
+# The fixture stays native. Exercise both URL pairs and reject unsupported CPUs
+# before any download. Each release runner also executes its own real binary.
+if TEST_ARCH=armv7l ./install.sh client >/dev/null 2>&1; then exit 1; fi
+[ ! -e "$work/urls" ] && [ ! -e "$bin" ] || exit 1
+TEST_ARCH=x86_64 ./install.sh client >/dev/null
+TEST_ARCH=aarch64 ./update.sh >/dev/null
+[ "$(wc -l < "$work/urls")" -eq 4 ]
 [ -s "$entry" ]
 [ -x "$bin" ]
 pin=$("$bin" identity)

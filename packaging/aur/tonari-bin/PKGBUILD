@@ -1,0 +1,23 @@
+pkgname=tonari-bin
+pkgver=0.5.0
+pkgrel=1
+pkgdesc="Use a second Linux PC as a wireless monitor, keyboard and mouse for GNOME"
+arch=('x86_64')
+url="https://github.com/hjosugi/tonari"
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'glib2' 'graphene' 'gtk4>=4.14' 'libcrypto.so=3-64' 'libssl.so=3-64'
+         'gstreamer>=1.24' 'gst-plugins-base' 'gst-plugins-good' 'gst-plugins-bad'
+         'gst-plugin-gtk4' 'gst-plugin-va' 'gst-plugin-pipewire')
+optdepends=('gst-libav: software decoding on clients without VA-API')
+provides=("tonari=$pkgver")
+conflicts=('tonari')
+options=('!strip' '!debug')
+source_x86_64=("tonari-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/tonari-x86_64-linux.tar.gz")
+sha256sums_x86_64=('8a66990667d7ccdb583dc408dd0a63fd611cf243d79910f77954cf7b75221bdb')
+
+package() {
+    install -Dm755 tonari "$pkgdir/usr/bin/tonari"
+    install -Dm755 pair.sh "$pkgdir/usr/share/tonari/pair.sh"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md README.ja.md
+}

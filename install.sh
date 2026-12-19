@@ -38,11 +38,7 @@ if [ "$ROLE" = update ]; then
 fi
 ARCH=$(uname -m)
 case "$ARCH" in
-    x86_64) ;;
-    aarch64)
-        echo "no prebuilt binary for $ARCH; install via AUR or build from source with cargo" >&2
-        exit 1
-        ;;
+    x86_64|aarch64) ;;
     *)
         echo "no prebuilt binary for $ARCH; build from source with cargo" >&2
         exit 1
@@ -95,9 +91,12 @@ cleanup() {
     rm -rf -- "$TMP"
 }
 trap cleanup EXIT
-URL="https://github.com/$REPO/releases/latest/download/tonari-x86_64-linux.tar.gz"
+URL="https://github.com/$REPO/releases/latest/download/tonari-$ARCH-linux.tar.gz"
 echo "downloading $URL"
-curl -fsSL "$URL" -o "$TMP/tonari.tar.gz"
+curl -fsSL "$URL" -o "$TMP/tonari.tar.gz" || {
+    echo "could not download the $ARCH release; check release assets or build from source" >&2
+    exit 1
+}
 curl -fsSL "$URL.sha256" -o "$TMP/checksum"
 expected=$(awk 'NR == 1 {print $1}' "$TMP/checksum")
 actual=$(sha256sum "$TMP/tonari.tar.gz" | awk '{print $1}')
