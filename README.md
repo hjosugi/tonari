@@ -89,10 +89,11 @@ spikes. A cable (even USB Ethernet adapters) is the single biggest improvement.
 
 ## Install, update, uninstall
 
-tonari supports **Linux (x86_64) only**. Windows and macOS are not supported
-(it depends on GNOME/mutter, GTK 4, GStreamer and VA-API).
+The Linux installer selects the x86_64 or aarch64 archive using `uname -m`.
+If the [release](https://github.com/hjosugi/tonari/releases) has no matching
+archive, build from source. ARM servers also need a VA-API encoder.
 
-### Install (x86_64)
+### Install
 
 Prebuilt binary, dependencies through pacman, apt or dnf:
 
@@ -105,6 +106,9 @@ curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh
 
 Installs to `~/.local/bin/tonari`. `server` installs a systemd user service;
 `client` adds a desktop entry.
+
+Arch users can [build tonari-bin](packaging/aur/tonari-bin/) from the published
+x86_64 release. Use pacman to upgrade or remove a package installation.
 
 From source (Rust 1.92+, OpenSSL 3+, GTK 4 and GStreamer development files):
 
@@ -289,7 +293,7 @@ changes without reconnecting. Older hosts still benefit from local reordering.
 
 - **Ctrl+Alt+Shift+S** shows frame rate, received bitrate, the latest control
   round trip and the peak of up to 30 recent samples. Packet totals since
-  connection count gaps filled by reordering or retransmission (復旧) and
+  connection count gaps filled by reordering, FEC or retransmission (復旧) and
   packets still missing at the deadline (欠落). A static screen can have a low fps.
 - Set a per-host bitrate cap, for example 5 or 8 Mbit/s on busy Wi-Fi.
   The server's limit always applies. Adaptive mode lowers the encoder target
@@ -301,6 +305,23 @@ changes without reconnecting. Older hosts still benefit from local reordering.
   fill the gap, requests a keyframe on failure, and discards late arrivals.
 - Fast pointer motion is coalesced before encryption. A click or keystroke
   immediately flushes the latest coordinates before the event.
+
+### Forward error correction on Wi-Fi
+
+On a host built with FEC support, set `fec = true` in `[server]` and restart
+the service, or use `tonari serve --fec`. Check for `video FEC: on` in
+`tonari probe HOST`. Older peers keep their existing video format.
+
+Each group of 2–16 RTP packets in one frame adds one encrypted parity
+datagram. This adds one packet per 16 in a full group, proportionally more
+for short groups. Singletons are sent alone. If one packet is missing and
+parity arrives in time, the client can reconstruct it without a round trip.
+Larger gaps still use the existing repair and keyframe paths. Leave FEC off
+on links with very little spare bandwidth.
+
+For a repeatable test, `tonari probe HOST --drop-every 100` discards every
+100th incoming UDP datagram at the receiver, including parity and retries.
+The simulated drop count can exceed the number of lost media packets.
 
 ### Clipboard
 
@@ -342,6 +363,7 @@ under `[client]` or `[server]`:
 | `[server] adaptive_bitrate` | true | false or `serve --fixed-bitrate` locks the rate and disables viewer caps |
 | `[client] max_bitrate` | 0 | per-host cap in kbit/s, 0 uses the server limit |
 | `[client] adaptive_bitrate`, `repair` | true, true | adjust bitrate and request missing packets |
+| `[server] fec` | false | send parity to compatible clients |
 | `[server] codec` | h264 | or h265 |
 | `[server] grace` | 20 | seconds a monitor waits for its client to return |
 | `[server] max_clients` | 4 | one monitor per client |
@@ -349,11 +371,25 @@ under `[client]` or `[server]`:
 
 ### Sleep
 
-While a paired client has a ready monitor or mirror, the server holds a logind
-sleep inhibitor so the host does not suspend on idle. Screen lock and lid
-handling stay untouched, and the inhibitor is released on disconnect. Leave
+Once the display and UDP route are ready, the server requests a systemd-logind
+sleep inhibitor per paired connection. It stays active during idle periods and
+video pauses. Disconnecting releases it even during monitor grace. Screen lock
+and lid handling stay unchanged. Leave
 automatic suspend enabled with `keep_awake = false` under `[server]` or by
 starting `tonari serve --allow-sleep`.
+
+Check current locks and their history on the host. If the request fails, the
+session continues under normal host power policy. A crash releases the lock
+without necessarily logging the release.
+
+```sh
+systemd-inhibit --list --no-pager | grep -F tonari
+journalctl --user -u tonari.service --since today -o json-pretty \
+  TONARI_EVENT=sleep_inhibited TONARI_EVENT=sleep_inhibit_failed TONARI_EVENT=sleep_released
+```
+
+For jobs that should keep the host awake after disconnect, wrap the job itself
+on the host, e.g. `systemd-inhibit --what=sleep --why="Build" cargo build --release`.
 
 ## Security
 
@@ -433,6 +469,8 @@ cargo test
 cargo test --release packet_cost -- --ignored --nocapture
 cargo build --release --bins --examples
 scripts/desktop-e2e.py  # desktop controls and sharing, needs PyGObject and wl-clipboard
+TONARI_E2E_SLEEP=1 scripts/e2e.sh
+TONARI_E2E_FEC=1 TONARI_E2E_DROP_EVERY=100 scripts/e2e.sh
 TONARI_E2E_MIRROR=1 scripts/e2e.sh  # mirror, pointer scaling, mode switching
 scripts/e2e.sh     # nested headless mutter: monitor, video, input, latency
 ```

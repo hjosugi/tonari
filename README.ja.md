@@ -61,9 +61,12 @@ tonari connect e14 --mirror --size 1280x720   # 転送する映像を縮小
 
 ## インストール・アップデート・アンインストール
 
-tonari は **Linux (x86_64) のみ** 対応です。Windows/Mac は未対応 (GNOME/mutter＋GTK 4＋GStreamer＋VA-API 依存のため)。
+対象は Linux です。インストーラーは `uname -m` に従い x86_64 または aarch64 の
+配布物を選びます。[リリース](https://github.com/hjosugi/tonari/releases)に対応する
+アーカイブがない場合はソースからビルドしてください。ARM でもサーバー側には
+VA-API 対応のエンコーダーが必要です。
 
-### インストール (x86_64)
+### インストール
 
 ```sh
 # GNOME 機 (モニターが増える側、サーバー)
@@ -74,6 +77,9 @@ curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh
 ```
 
 `~/.local/bin/tonari` に入ります。`server` は systemd ユーザーサービスを、`client` はアプリ一覧に項目を足します。
+
+Arch Linux 向けの [tonari-bin のビルド手順](packaging/aur/tonari-bin/) は
+公開済みの x86_64 版を使います。パッケージで導入した場合は更新と削除に pacman を使います。
 
 ソースから入れる場合 (Rust 1.92+、OpenSSL 3 以降・GTK 4・GStreamer 開発ファイル必要):
 
@@ -222,7 +228,7 @@ tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元�
 
 両端を 0.4.1 以上に更新し、歯車 →「映像と通信」で設定します。通信設定だけを変える場合は「保存して適用」で接続を維持します。旧サーバーでも通常の接続と短時間の並べ替えは使えます。
 
-- **Ctrl+Alt+Shift+S** で、フレームレート、受信ビットレート、最新の制御通信の往復時間（RTT）と直近最大 30 回のピークを表示します。「復旧」は並べ替えや再送で間に合った映像パケット、「欠落」は間に合わなかったパケットの接続後の累計です。画面が静止しているときも fps は下がります。
+- **Ctrl+Alt+Shift+S** で、フレームレート、受信ビットレート、最新の制御通信の往復時間（RTT）と直近最大 30 回のピークを表示します。「復旧」は並べ替え、前方誤り訂正（FEC）、再送で間に合った映像パケット、「欠落」は間に合わなかったパケットの接続後の累計です。画面が静止しているときも fps は下がります。
 - 転送量が多い場合は上限を 5 または 8 Mbit/s にします。接続先の上限を超える指定は切り詰めます。自動調整を有効にすると、往復の遅れや映像の復旧要求が続いたときに下げ、安定後に段階的に戻します。エンコーダーが動作中の変更に対応している場合に使えます。
 - 再送を有効にすると、連番が抜けた場合に限り、最大 16 個の再送を TLS 経由で要求します。送信側はその接続の直近 128 個の暗号化済みパケットを保持し、150 ms 以内のものを一度だけ再送できます。受信側は最大 16 ms を目安に待ち、補えなければキーフレームを要求します。古いパケットは後から表示しません。
 - ポインターの移動が連続するときは送信前に最新の座標にまとめます。クリックやキー入力は直前の座標を送ってからすぐに転送します。
@@ -251,6 +257,7 @@ tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元�
 | `[server] adaptive_bitrate` | true | false または `serve --fixed-bitrate` で固定し、接続元からの上限変更も無効化 |
 | `[client] max_bitrate` | 0 | 接続先ごとの上限（kbit/s）。0 で接続先の値を使用 |
 | `[client] adaptive_bitrate`, `repair` | true, true | ビットレートの自動調整、欠落パケットの再送 |
+| `[server] fec` | false | 対応するクライアントへ復旧用パケットを追加送信 |
 | `[server] codec` | h264 | または h265 |
 | `[server] grace` | 20 | クライアントの戻りを待つ秒数 |
 | `[server] max_clients` | 4 | クライアントごとにモニター 1 枚 |
@@ -258,11 +265,38 @@ tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元�
 
 ### スリープ
 
-接続済みのクライアントに準備のできたモニターまたはミラーがある間、サーバーは
-logind のスリープ抑止を保持し、無操作でのサスペンドを防ぎます。画面ロックと
-蓋の動作には触れず、切断で抑止を外します。自動サスペンドを有効のままにするには
+認証後に映像の準備ができると、接続先で systemd-logind にスリープの抑止を要求します。
+無操作や映像の一時停止中も保持し、切断時に接続ごとに解除します。再接続待ちの
+仮想画面だけが残っている間は保持しません。画面ロックや蓋を閉じたときの動作は変えません。
+自動サスペンドを有効のままにするには
 `[server]` に `keep_awake = false` を書くか、`tonari serve --allow-sleep` で
 起動します。
+
+接続先で現在の抑止と取得・失敗・解除の履歴を確認できます。取得に失敗しても接続は続き、
+OS の設定に従ってスリープします。強制終了時は OS が抑止を解除し、解除ログが残らないことがあります。
+
+```sh
+systemd-inhibit --list --no-pager | grep -F tonari
+journalctl --user -u tonari.service --since today -o json-pretty \
+  TONARI_EVENT=sleep_inhibited TONARI_EVENT=sleep_inhibit_failed TONARI_EVENT=sleep_released
+```
+
+切断後も動かしたい処理は、接続先でその処理自体に抑止を付けます。例えば
+`systemd-inhibit --what=sleep --why="Build" cargo build --release` はビルドの終了まで抑止を維持します。
+
+### Wi-Fi での前方誤り訂正（FEC）
+
+FEC 対応版で、接続先の `[server]` に `fec = true` を書いてサービスを再起動するか、
+`tonari serve --fec` で起動します。`tonari probe HOST` の `video FEC: on` で
+有効になったことを確認できます。片方が旧版なら従来の方式でつながります。
+
+同一フレーム内の映像パケット 2〜16 個に対し、暗号化した復旧用パケットを 1 個追加します。
+16 個ならパケット数は 6.25% 増え、短い組では比率が上がります。1 個だけなら追加しません。
+組の中で 1 個欠けても復旧用パケットが間に合えば、再送を待たずに復元できます。
+復元できない場合は従来の再送やキーフレーム要求を使います。帯域に余裕がない場合は既定のオフで使います。
+
+`tonari probe HOST --drop-every 100` で受信する UDP データグラムを 100 個に 1 個捨てられます。
+復旧用パケットや再送も対象なので、模擬欠落数と映像の欠落数が異なる場合があります。
 
 ## セキュリティ
 
@@ -327,6 +361,8 @@ cargo test
 cargo test --release packet_cost -- --ignored --nocapture
 cargo build --release --bins --examples
 scripts/desktop-e2e.py  # GTK 間の入力・共有・再接続。PyGObject と wl-clipboard が必要
+TONARI_E2E_SLEEP=1 scripts/e2e.sh
+TONARI_E2E_FEC=1 TONARI_E2E_DROP_EVERY=100 scripts/e2e.sh
 TONARI_E2E_MIRROR=1 scripts/e2e.sh  # ミラー・入力座標・表示切り替え
 scripts/e2e.sh     # 入れ子の headless mutter で、モニター・映像・入力・遅延を確認
 ```
