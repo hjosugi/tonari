@@ -89,6 +89,9 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
                 "ready after {} ms: {width}x{height} {codec}",
                 s.ready_at.unwrap().as_millis()
             );
+            if let Some(link) = &s.link {
+                println!("key exchange: {}", link.key_exchange());
+            }
             let Some(codec) = media::codec(&codec) else {
                 s.result = Err(format!("unknown codec {codec}"));
                 ml.quit();

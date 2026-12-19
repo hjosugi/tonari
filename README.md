@@ -360,6 +360,11 @@ filter allows Tailscale address ranges. On a LAN, limit `--allow` or
 
 On every path, control and input use mutually pinned TLS 1.3. A TLS exporter
 binds separate video and UDP punch keys to the connection and client ID.
+When both ends run OpenSSL 3.5 or newer, the key agreement combines P-256 with
+ML-KEM-768, so traffic recorded today stays private against a later quantum
+computer. Otherwise it is P-256 alone. `tonari probe`, the statistics overlay
+and the server log name the one in use, and `tonari doctor` reports whether
+this machine can offer it. Device identities remain ECDSA P-256 signatures.
 AES-256-GCM authenticates and encrypts entire encoded RTP packets and punches.
 Receivers discard replays. Addresses, traffic volume and timing remain visible.
 Compromised endpoints and privileged local recorders are outside this protection.
@@ -392,9 +397,10 @@ startup. The kernel FIPS flag or OpenSSL FIPS defaults also trigger enforcement.
 fips = true
 ```
 
-TLS 1.3 uses P-256 ECDHE, ECDSA and AES-256-GCM. In this mode the FIPS
-provider generates UDP encryption IVs internally. Deployments requiring ML-KEM
-are unsupported. The local check cannot attest to the remote configuration.
+In this mode TLS 1.3 uses P-256 ECDHE, ECDSA and AES-256-GCM, and the ML-KEM
+hybrid is not offered. The FIPS provider generates UDP encryption IVs
+internally. Deployments requiring ML-KEM are unsupported. The local check
+cannot attest to the remote configuration.
 
 **tonari has no FIPS 140-2/3 certification.** Validation applies to specific
 cryptographic modules under their documented operating conditions. Verify the

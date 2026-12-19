@@ -143,6 +143,16 @@ pub fn run(codec: Codec) -> anyhow::Result<bool> {
         );
     }
     println!(
+        "post-quantum key exchange (P-256 + ML-KEM-768): {}",
+        if crate::crypto::hybrid_available() {
+            "offered when the peer also has OpenSSL 3.5 or newer"
+        } else if crate::fips::enabled() {
+            "not offered in FIPS mode"
+        } else {
+            "unavailable, this OpenSSL is older than 3.5 (connections use P-256)"
+        }
+    );
+    println!(
         "codec checked: {} (use --codec h265 to check HEVC)",
         media::codec(c.name).map_or("?", |c| c.name)
     );

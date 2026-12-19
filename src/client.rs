@@ -117,6 +117,7 @@ struct Client {
     supports_input_only: bool,
     host_max_kbps: u32,
     supports_repair: bool,
+    key_exchange: String,
     layout: Option<edge::Target>,
     edge_running: Option<(edge::Target, crate::proto::Side, bool)>,
     quitting: bool,
@@ -341,6 +342,7 @@ impl Client {
                 supports_input_only: false,
                 host_max_kbps: 0,
                 supports_repair: false,
+                key_exchange: String::new(),
                 layout: None,
                 edge_running: None,
                 hidden: false,
@@ -612,6 +614,8 @@ impl Client {
                 c.stats.set_text("");
                 c.host_max_kbps = max_kbps;
                 c.supports_repair = repair;
+                c.key_exchange = c.link.as_ref().map(Link::key_exchange).unwrap_or_default();
+                log::info!("key exchange: {}", c.key_exchange);
                 c.sync_video();
                 c.stream = (width, height);
                 c.cursor = cursor;
@@ -1169,6 +1173,14 @@ impl Client {
         text.push_str(&format!(
             "\n接続後のパケット  復旧 {recovered} · 欠落 {missing}"
         ));
+        if !self.key_exchange.is_empty() {
+            let note = if self.key_exchange.contains("ML-KEM") {
+                "（耐量子）"
+            } else {
+                ""
+            };
+            text.push_str(&format!("\n鍵交換  {}{note}", self.key_exchange));
+        }
         self.stats.set_text(&text);
     }
 }

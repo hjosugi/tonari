@@ -1106,11 +1106,12 @@ impl Server {
                         conn.edge = edge && self.opts.allow_mirror && primary.is_none();
                         conn.punch_key = Some(punch);
                         log::info!(
-                            "client {} ({cid}) wants {}x{}@{:.2}",
+                            "client {} ({cid}) wants {}x{}@{:.2}, key exchange {}",
                             conn.peer,
                             mode.0,
                             mode.1,
-                            mode.2
+                            mode.2,
+                            conn.tls.key_exchange()
                         );
                         let session = Session {
                             session_id: conn.nonce.clone(),

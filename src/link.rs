@@ -546,6 +546,11 @@ impl Link {
         self.inner.borrow().rtt_ms
     }
 
+    /// TLS key agreement of this connection, e.g. "P-256 + ML-KEM-768".
+    pub fn key_exchange(&self) -> String {
+        self.inner.borrow().tls.key_exchange()
+    }
+
     pub fn close(&self, reason: &str) {
         self.shutdown(reason, false);
     }

@@ -2,22 +2,71 @@
 //! Only the TLS record layer and authenticated datagrams reach the sockets.
 
 use std::collections::VecDeque;
+use std::ffi::{CStr, c_char, c_int};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::{Context, Result, ensure};
+use foreign_types::ForeignTypeRef;
 use openssl::asn1::Asn1Time;
 use openssl::bn::{BigNum, MsbOption};
 use openssl::cipher::Cipher;
 use openssl::cipher_ctx::CipherCtx;
 use openssl::hash::{MessageDigest, hash};
 use openssl::pkey::{PKey, Private};
-use openssl::ssl::{ErrorCode, Ssl, SslContext, SslMethod, SslStream, SslVerifyMode, SslVersion};
+use openssl::ssl::{
+    ErrorCode, Ssl, SslContext, SslMethod, SslRef, SslStream, SslVerifyMode, SslVersion,
+};
 use openssl::x509::{X509, X509Name, X509Ref};
 
 use crate::config::Config;
 use crate::net::Outbox;
+
+unsafe extern "C" {
+    fn SSL_group_to_name(ssl: *mut openssl_sys::SSL, id: c_int) -> *const c_char;
+}
+
+/// P-256 ECDH combined with ML-KEM-768 (FIPS 203): a recorded session stays
+/// private even if elliptic curves are broken later. OpenSSL 3.5 or newer.
+const HYBRID_GROUP: &str = "SecP256r1MLKEM768";
+
+/// Whether this OpenSSL can offer the hybrid. Peers still have to agree.
+pub fn hybrid_available() -> bool {
+    !crate::fips::enabled()
+        && SslContext::builder(SslMethod::tls())
+            .is_ok_and(|mut ctx| ctx.set_groups_list(HYBRID_GROUP).is_ok())
+}
+
+/// The key agreement a finished handshake settled on, for people to read.
+fn key_exchange(ssl: &SslRef) -> String {
+    const SSL_CTRL_GET_NEGOTIATED_GROUP: c_int = 134;
+    // SAFETY: a live handle. Both calls only read the session, and the name
+    // is a static string owned by the provider that registered the group.
+    let name = unsafe {
+        let id = openssl_sys::SSL_ctrl(
+            ssl.as_ptr(),
+            SSL_CTRL_GET_NEGOTIATED_GROUP,
+            0,
+            std::ptr::null_mut(),
+        );
+        let name = SSL_group_to_name(ssl.as_ptr(), id as c_int);
+        if name.is_null() {
+            return "unknown".into();
+        }
+        CStr::from_ptr(name).to_string_lossy()
+    };
+    if name.eq_ignore_ascii_case(HYBRID_GROUP) {
+        "P-256 + ML-KEM-768".into()
+    } else if ["secp256r1", "prime256v1", "P-256"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+    {
+        "P-256".into()
+    } else {
+        name.into_owned()
+    }
+}
 
 fn fingerprint(cert: &X509Ref) -> Result<String> {
     let der = cert.public_key()?.public_key_to_der()?;
@@ -96,6 +145,10 @@ impl Identity {
     }
 
     fn context(&self, pins: Vec<String>) -> Result<SslContext> {
+        self.context_with(pins, !crate::fips::enabled())
+    }
+
+    fn context_with(&self, pins: Vec<String>, hybrid: bool) -> Result<SslContext> {
         for pin in &pins {
             ensure!(
                 pin.len() == 64 && pin.bytes().all(|c| c.is_ascii_hexdigit()),
@@ -106,7 +159,15 @@ impl Identity {
         ctx.set_min_proto_version(Some(SslVersion::TLS1_3))?;
         ctx.set_max_proto_version(Some(SslVersion::TLS1_3))?;
         ctx.set_ciphersuites("TLS_AES_256_GCM_SHA384")?;
-        ctx.set_groups_list("P-256")?;
+        // Offer the hybrid first. Older peers and libraries, and the FIPS
+        // profile, stay on P-256 alone.
+        if !(hybrid
+            && ctx
+                .set_groups_list(&format!("{HYBRID_GROUP}:P-256"))
+                .is_ok())
+        {
+            ctx.set_groups_list("P-256")?;
+        }
         ctx.set_sigalgs_list("ecdsa_secp256r1_sha256")?;
         ctx.set_num_tickets(0)?;
         ctx.set_certificate(&self.cert)?;
@@ -198,6 +259,10 @@ impl Control {
         self.0.ssl().is_init_finished()
     }
 
+    pub fn key_exchange(&self) -> String {
+        key_exchange(self.0.ssl())
+    }
+
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Vec<u8>> {
         self.0.get_mut().input.extend(bytes);
         if !self.established() {
@@ -242,7 +307,7 @@ impl Control {
     }
 }
 
-fn keys(ssl: &openssl::ssl::SslRef, id: &str) -> Result<(Sealer, Opener)> {
+fn keys(ssl: &SslRef, id: &str) -> Result<(Sealer, Opener)> {
     ensure!(ssl.is_init_finished(), "TLS not established");
     let key = |label: &str| -> Result<[u8; 32]> {
         let mut key = [0u8; 32];
@@ -443,6 +508,13 @@ mod tests {
         let (s, c) = handshake(&server, &client);
         let (s, c) = (s?, c?);
         assert_eq!(s.ssl().version_str(), "TLSv1.3");
+        let expected = if hybrid_available() {
+            "P-256 + ML-KEM-768"
+        } else {
+            "P-256"
+        };
+        assert_eq!(key_exchange(s.ssl()), expected);
+        assert_eq!(key_exchange(c.ssl()), expected);
         assert_eq!(
             s.ssl().current_cipher().unwrap().name(),
             "TLS_AES_256_GCM_SHA384"
@@ -464,6 +536,24 @@ mod tests {
         let wrong_server = b.context(vec![fingerprint(&stranger.cert)?])?;
         assert!(handshake(&server, &wrong_server).1.is_err());
         assert!(handshake(&a.context(vec![])?, &client).0.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn older_peers_agree_on_p256_in_either_role() -> Result<()> {
+        let a = Identity::generate()?;
+        let b = Identity::generate()?;
+        for (server_hybrid, client_hybrid) in [(false, true), (true, false), (false, false)] {
+            let server = a.context_with(vec![fingerprint(&b.cert)?], server_hybrid)?;
+            let client = b.context_with(vec![fingerprint(&a.cert)?], client_hybrid)?;
+            let (s, c) = handshake(&server, &client);
+            let (s, c) = (s?, c?);
+            assert_eq!(key_exchange(s.ssl()), "P-256");
+            assert_eq!(key_exchange(c.ssl()), "P-256");
+            let (mut video, _) = keys(s.ssl(), "client")?;
+            let (_, mut frames) = keys(c.ssl(), "client")?;
+            assert_eq!(frames.open(&video.seal(b"frame")?).unwrap(), b"frame");
+        }
         Ok(())
     }
 
