@@ -21,6 +21,7 @@ use crate::receiver::{Receiver, ReceiverEvent};
 
 #[derive(Clone)]
 pub struct ProbeOptions {
+    pub mirror: bool,
     pub tls: openssl::ssl::SslContext,
     pub port: u16,
     pub size: (u32, u32),
@@ -62,6 +63,7 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
         result: Ok(()),
     }));
     let hello = Hello {
+        mirror: opts.mirror,
         width: opts.size.0,
         height: opts.size.1,
         refresh: opts.refresh,

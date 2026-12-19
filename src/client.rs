@@ -24,6 +24,7 @@ use crate::receiver::{Receiver, ReceiverEvent};
 
 #[derive(Clone)]
 pub struct ConnectOptions {
+    pub mirror: bool,
     pub tls: openssl::ssl::SslContext,
     pub host: String,
     pub port: u16,
@@ -108,6 +109,7 @@ pub fn run(opts: ConnectOptions, host_ip: IpAddr, client_id: String) -> anyhow::
     gstreamer::init()?;
     let app = gtk4::Application::builder()
         .application_id(crate::APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
     let state: Rc<RefCell<Option<Shared>>> = Rc::new(RefCell::new(None));
 
@@ -134,19 +136,33 @@ pub fn run(opts: ConnectOptions, host_ip: IpAddr, client_id: String) -> anyhow::
             glib::ControlFlow::Break
         });
     }
-    {
-        let state = state.clone();
-        app.connect_activate(move |app| {
-            if let Some(c) = state.borrow().as_ref() {
-                // Started again while running: bring the window back or hide it.
+    // A second invocation for the same peer can change capture mode without
+    // spawning a competing client. Never retarget an active input session.
+    let mode = if opts.mirror { "mirror" } else { "extend" };
+    let endpoint = format!("{}:{}", opts.host, opts.port);
+    let expected = endpoint.clone();
+    app.connect_command_line(move |app, cmd| {
+        let args = cmd.arguments();
+        if args.len() != 3 || args[1] != expected.as_str() {
+            return glib::ExitCode::FAILURE;
+        }
+        if let Some(c) = state.borrow().as_ref() {
+            let mirror = args[2] == "mirror";
+            if c.borrow().opts.mirror == mirror {
                 Client::toggle(c);
-                return;
+            } else {
+                Client::switch_mode(c, mirror);
             }
+        } else {
             let c = Client::build(app, opts.clone(), host_ip, client_id.clone());
             *state.borrow_mut() = Some(c);
-        });
-    }
-    app.run_with_args::<&str>(&[]);
+        }
+        glib::ExitCode::SUCCESS
+    });
+    anyhow::ensure!(
+        app.run_with_args(&["tonari", &endpoint, mode]) == glib::ExitCode::SUCCESS,
+        "close the other tonari window before connecting to a different host"
+    );
     Ok(())
 }
 
@@ -331,6 +347,7 @@ impl Client {
         )));
         let weak = c.weak.clone();
         let hello = Hello {
+            mirror: c.opts.mirror,
             width: w,
             height: h,
             refresh: hz,
@@ -395,7 +412,12 @@ impl Client {
                     move |ev| {
                         let Some(c) = weak.upgrade() else { return };
                         match ev {
-                            ReceiverEvent::KeyframeNeeded => c.borrow().send(&Msg::Keyframe),
+                            ReceiverEvent::KeyframeNeeded => {
+                                let c = c.borrow();
+                                if !c.hidden {
+                                    c.send(&Msg::Keyframe);
+                                }
+                            }
                             ReceiverEvent::Error(e) => {
                                 let link = c.borrow_mut().link.take();
                                 if let Some(l) = link {
@@ -504,32 +526,23 @@ impl Client {
         }
     }
 
-    /// Event position in picture coordinates, and whether it is on the picture.
-    fn picture_point(&self, event: &gdk::Event) -> Option<(f64, f64, bool)> {
+    /// Map directly into stream pixels. Ignore letterbox bars except
+    /// while dragging a pressed button out of the picture.
+    fn stream_point(&self, event: &gdk::Event) -> Option<(f64, f64, bool)> {
         let (x, y) = event.position()?;
         let (tx, ty) = self.window.surface_transform();
         let p = self.window.compute_point(
             &self.picture,
             &graphene::Point::new((x - tx) as f32, (y - ty) as f32),
         )?;
-        let (px, py) = (f64::from(p.x()), f64::from(p.y()));
-        let (pw, ph) = (
-            f64::from(self.picture.width()),
-            f64::from(self.picture.height()),
-        );
-        Some((px, py, (0.0..pw).contains(&px) && (0.0..ph).contains(&py)))
-    }
-
-    fn stream_point(&self, px: f64, py: f64) -> (f64, f64) {
-        let (x, y, _) = geometry::to_stream(
-            px,
-            py,
+        Some(geometry::to_stream(
+            f64::from(p.x()),
+            f64::from(p.y()),
             f64::from(self.picture.width()),
             f64::from(self.picture.height()),
             self.stream.0,
             self.stream.1,
-        );
-        (x, y)
+        ))
     }
 
     fn on_input(&mut self, event: &gdk::Event) -> (glib::Propagation, Option<Hotkey>) {
@@ -574,13 +587,12 @@ impl Client {
                 if !ready {
                     return (Proceed, None);
                 }
-                let Some((px, py, inside)) = self.picture_point(event) else {
+                let Some((x, y, inside)) = self.stream_point(event) else {
                     return (Proceed, None);
                 };
                 if !inside && self.buttons.is_empty() {
                     return (Proceed, None);
                 }
-                let (x, y) = self.stream_point(px, py);
                 if (x, y) != self.pointer {
                     self.pointer = (x, y);
                     self.send(&Msg::Motion { x, y });
@@ -598,13 +610,12 @@ impl Client {
                     return (Proceed, None);
                 };
                 if event.event_type() == T::ButtonPress {
-                    let Some((px, py, inside)) = self.picture_point(event) else {
+                    let Some((x, y, inside)) = self.stream_point(event) else {
                         return (Proceed, None);
                     };
                     if !inside {
                         return (Proceed, None);
                     }
-                    let (x, y) = self.stream_point(px, py);
                     self.pointer = (x, y);
                     self.send(&Msg::Motion { x, y });
                     if self.buttons.press(code) {
@@ -625,7 +636,7 @@ impl Client {
                 let Some(s) = event.downcast_ref::<gdk::ScrollEvent>() else {
                     return (Proceed, None);
                 };
-                if !self.picture_point(event).is_some_and(|p| p.2) {
+                if !self.stream_point(event).is_some_and(|p| p.2) {
                     return (Proceed, None);
                 }
                 let (dx, dy) = s.deltas();
@@ -658,11 +669,51 @@ impl Client {
                     window.fullscreen();
                 }
             }
+            Hotkey::Mirror => {
+                let mirror = !this.borrow().opts.mirror;
+                Self::switch_mode(this, mirror);
+            }
             Hotkey::Stats => {
                 let c = this.borrow();
                 c.stats.set_visible(!c.stats.is_visible());
             }
         }
+    }
+
+    fn switch_mode(this: &Shared, mirror: bool) {
+        if mirror
+            && this
+                .borrow()
+                .link
+                .as_ref()
+                .is_some_and(|l| l.is_ready() && !l.allows_mirror())
+        {
+            let c = this.borrow();
+            c.set_status(Some(
+                "Mirror unavailable. Update the server and set [server] allow_mirror = true.",
+            ));
+            let weak = c.weak.clone();
+            glib::timeout_add_local_once(Duration::from_secs(4), move || {
+                if let Some(c) = weak.upgrade()
+                    && c.borrow().link.as_ref().is_some_and(Link::is_ready)
+                {
+                    c.borrow().set_status(None);
+                }
+            });
+            return;
+        }
+        // Release held keys and end the previous capture before requesting
+        // the other mode. quit suppresses automatic retries during teardown.
+        Self::quit(this);
+        let window = {
+            let mut c = this.borrow_mut();
+            c.quitting = false;
+            c.opts.mirror = mirror;
+            c.retry_delay = Duration::from_millis(500);
+            c.window.clone()
+        };
+        window.present();
+        Self::connect(this);
     }
 
     fn toggle(this: &Shared) {

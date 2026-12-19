@@ -43,8 +43,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Give this GNOME session a virtual monitor for each client that connects
+    /// Share a new virtual monitor per client, or mirror the primary monitor
     Serve {
+        /// Share the existing primary screen with paired clients
+        #[arg(long)]
+        mirror: bool,
+        /// Allow paired clients to choose --mirror instead of an extra monitor
+        #[arg(long)]
+        allow_mirror: bool,
         /// Address to listen on
         #[arg(long)]
         listen: Option<IpAddr>,
@@ -74,6 +80,9 @@ enum Command {
     Connect {
         /// Server host name, IP address or Tailscale name (default: [client] host in the config)
         host: Option<String>,
+        /// Request the server's existing primary screen (requires --allow-mirror)
+        #[arg(long)]
+        mirror: bool,
         #[arg(long)]
         port: Option<u16>,
         /// Index of the local monitor to use
@@ -98,6 +107,9 @@ enum Command {
     /// Connect without a window, decode for a while and print timings
     Probe {
         host: Option<String>,
+        /// Request the server's existing primary screen (requires --allow-mirror)
+        #[arg(long)]
+        mirror: bool,
         #[arg(long)]
         port: Option<u16>,
         #[arg(long, value_parser = proto::parse_size, default_value = "1280x720")]
@@ -209,6 +221,8 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
     fips::check(required, matches!(command, Command::Doctor { .. }))?;
     match command {
         Command::Serve {
+            mirror,
+            allow_mirror,
             listen,
             port,
             allow,
@@ -235,6 +249,9 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             }
             networks.extend(allow);
             let opts = server::ServeOptions {
+                allow_mirror: allow_mirror
+                    || cfg.get_parsed("server", "allow_mirror")?.unwrap_or(false),
+                mirror: mirror || cfg.get_parsed("server", "mirror")?.unwrap_or(false),
                 audit: audit::Audit::new(cfg.get("server", "audit"))?,
                 tls: crypto::server_context(&cfg)?,
                 listen: listen
@@ -263,6 +280,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
         }
         Command::Connect {
             host,
+            mirror,
             port,
             monitor,
             size,
@@ -282,6 +300,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                     .map_err(|e| anyhow::anyhow!(e))?,
             };
             let opts = client::ConnectOptions {
+                mirror: mirror || cfg.get_parsed("client", "mirror")?.unwrap_or(false),
                 tls: crypto::client_context(&cfg, &host)?,
                 host,
                 port: port
@@ -301,6 +320,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
         }
         Command::Probe {
             host,
+            mirror,
             port,
             size,
             refresh,
@@ -314,6 +334,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             let ip = net::resolve_host(&host)?;
             println!("probing {host} ({ip})");
             let opts = probe::ProbeOptions {
+                mirror,
                 tls: crypto::client_context(&cfg, &host)?,
                 port: port
                     .or(cfg.get_parsed("client", "port")?)

@@ -74,10 +74,15 @@ pub struct SenderSettings {
     /// Resend the last frame this often when the screen is static, so a
     /// requested keyframe arrives quickly. 0 disables.
     pub keepalive_ms: u32,
+    pub mirror_size: Option<(u32, u32)>,
 }
 
 pub fn sender_description(node_id: u32, s: &SenderSettings) -> String {
     let c = s.codec;
+    let scale = s
+        .mirror_size
+        .map(|(w, h)| format!(",width={w},height={h},pixel-aspect-ratio=1/1"))
+        .unwrap_or_default();
     let pay_extra = if c.name == "h264" {
         " aggregate-mode=zero-latency"
     } else {
@@ -85,8 +90,9 @@ pub fn sender_description(node_id: u32, s: &SenderSettings) -> String {
     };
     format!(
         "pipewiresrc name=src path={node_id} do-timestamp=true keepalive-time={keepalive} \
+         ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
          ! vapostproc \
-         ! video/x-raw(memory:VAMemory),format=NV12 \
+         ! video/x-raw(memory:VAMemory),format=NV12{scale} \
          ! {enc} name=enc rate-control=cbr bitrate={bitrate} cpb-size={cpb} b-frames=0 ref-frames=1 \
            key-int-max=1024 target-usage={tu} \
          ! {parse} config-interval=-1 \
@@ -143,10 +149,13 @@ mod tests {
                 fps: 60.0,
                 target_usage: 6,
                 keepalive_ms: 100,
+                mirror_size: None,
             },
         );
         for needle in [
             "path=42",
+            "max-size-buffers=1",
+            "leaky=downstream",
             "b-frames=0",
             "ref-frames=1",
             "rate-control=cbr",
@@ -167,10 +176,14 @@ mod tests {
                 fps: 60.0,
                 target_usage: 6,
                 keepalive_ms: 0,
+                mirror_size: Some((1280, 720)),
             },
         );
         assert!(
-            d.contains("vah265enc") && d.contains("rtph265pay") && !d.contains("aggregate-mode")
+            d.contains("width=1280,height=720")
+                && d.contains("vah265enc")
+                && d.contains("rtph265pay")
+                && !d.contains("aggregate-mode")
         );
     }
 

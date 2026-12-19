@@ -25,7 +25,7 @@ use crate::audit::{Audit, Event, Session};
 use crate::crypto::{Control, Opener, Sealer};
 use crate::inputmap::PressedSet;
 use crate::media::{self, Codec, SenderSettings};
-use crate::mutter::VirtualMonitor;
+use crate::mutter::{Monitor, Primary};
 use crate::net::{self, Outbox};
 use crate::proto::{self, LineReader, Msg, Network};
 
@@ -33,6 +33,8 @@ const LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
 const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(150);
 
 pub struct ServeOptions {
+    pub mirror: bool,
+    pub allow_mirror: bool,
     pub audit: Audit,
     pub tls: openssl::ssl::SslContext,
     pub listen: IpAddr,
@@ -78,6 +80,7 @@ struct Route {
 }
 
 struct Display {
+    mirror: bool,
     keys: PressedSet,
     buttons: PressedSet,
     session: Session,
@@ -85,7 +88,7 @@ struct Display {
     width: u32,
     height: u32,
     refresh: f64,
-    vm: Option<VirtualMonitor>,
+    vm: Option<Monitor>,
     pipeline: Option<gst::Pipeline>,
     bus_watch: Option<gst::bus::BusWatchGuard>,
     /// Frames are dropped at the source while this is set.
@@ -367,6 +370,7 @@ impl Server {
                 v: proto::PROTOCOL_VERSION,
                 nonce: conn.nonce.clone(),
                 udp: self.opts.port,
+                allow_mirror: self.opts.mirror || self.opts.allow_mirror,
             });
         }
         if conn.client_id.is_some() && !data.is_empty() {
@@ -410,6 +414,7 @@ impl Server {
         conn.tls.close();
         let _ = conn.stream.shutdown(Shutdown::Both);
         let Some(cid) = conn.client_id else { return };
+        // A mirror has no windows to preserve. End capture immediately.
         let grace = self.opts.grace_secs;
         let Some(d) = self.displays.get_mut(&cid) else {
             return;
@@ -420,7 +425,7 @@ impl Server {
         d.conn = None;
         *d.route.lock().unwrap() = None;
         d.apply();
-        if bye || grace == 0 {
+        if bye || d.mirror || grace == 0 {
             self.teardown(
                 &cid,
                 if bye {
@@ -459,11 +464,15 @@ impl Server {
 
     fn teardown(&mut self, cid: &str, reason: &str) {
         if let Some(mut d) = self.displays.remove(cid) {
-            log::info!("removing the virtual monitor of {cid}: {reason}");
+            let event = if d.mirror {
+                log::info!("stopping mirror of {cid}: {reason}");
+                Event::MirrorStop
+            } else {
+                log::info!("removing the virtual monitor of {cid}: {reason}");
+                Event::MonitorRemove
+            };
             d.stop();
-            self.opts
-                .audit
-                .record(&d.session, Event::MonitorRemove, None);
+            self.opts.audit.record(&d.session, event, None);
         }
     }
 
@@ -572,7 +581,7 @@ impl Server {
 
     // Displays
 
-    fn ensure_display(&mut self, id: u64, video: Sealer) {
+    fn ensure_display(&mut self, id: u64, video: Sealer, primary: Option<Primary>) {
         let Some(conn) = self.conns.get(&id) else {
             return;
         };
@@ -600,7 +609,11 @@ impl Server {
             failed: false,
         });
         if let Some(d) = self.displays.get_mut(&cid) {
-            if (d.width, d.height) == (w, h) && (d.refresh - hz).abs() < 0.5 {
+            if primary.is_none()
+                && !d.mirror
+                && (d.width, d.height) == (w, h)
+                && (d.refresh - hz).abs() < 0.5
+            {
                 log::info!("reusing the virtual monitor {w}x{h} of {cid}");
                 if let Some(g) = d.grace.take() {
                     g.remove();
@@ -628,11 +641,12 @@ impl Server {
         let generation = self.next();
         let (w1, w2) = (self.weak.clone(), self.weak.clone());
         let (k1, k2) = (cid.clone(), cid.clone());
-        let vm = VirtualMonitor::start(
+        let vm = Monitor::start(
             &self.bus,
             w,
             h,
             hz,
+            primary.as_ref(),
             move |node| {
                 let w = w1.clone();
                 let key = k1.clone();
@@ -659,10 +673,16 @@ impl Server {
         );
         match vm {
             Ok(vm) => {
-                self.opts.audit.record(&session, Event::MonitorCreate, None);
+                let event = if primary.is_some() {
+                    Event::MirrorStart
+                } else {
+                    Event::MonitorCreate
+                };
+                self.opts.audit.record(&session, event, None);
                 self.displays.insert(
                     cid,
                     Display {
+                        mirror: primary.is_some(),
                         keys: PressedSet::default(),
                         buttons: PressedSet::default(),
                         session,
@@ -715,6 +735,7 @@ impl Server {
             fps: d.refresh,
             target_usage: self.opts.target_usage,
             keepalive_ms: 100,
+            mirror_size: d.mirror.then_some((d.width, d.height)),
         };
         let desc = media::sender_description(node, &settings);
         log::debug!("sender pipeline: {desc}");
@@ -852,6 +873,7 @@ impl Server {
         conn.sent_ready = true;
         conn.send(&Msg::Ready {
             codec: self.opts.codec.name.to_string(),
+            mirror: d.mirror,
             w: d.width,
             h: d.height,
         });
@@ -873,6 +895,7 @@ impl Server {
                 h,
                 hz,
                 id: client_id,
+                mirror,
             } => {
                 let Some(conn) = self.conns.get_mut(&id) else {
                     return;
@@ -897,6 +920,23 @@ impl Server {
                             self.fail_conn(id, "TLS key export failed");
                             return;
                         };
+                        // Only the server operator can expose an existing desktop.
+                        if mirror && !(self.opts.mirror || self.opts.allow_mirror) {
+                            self.fail_conn(id, "mirror requests are disabled");
+                            return;
+                        }
+                        let primary = if self.opts.mirror || mirror {
+                            match Primary::current(&self.bus) {
+                                Ok(p) => Some(p),
+                                Err(e) => {
+                                    self.fail_conn(id, &format!("mirror: {e}"));
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let mode = primary.as_ref().map_or(mode, |p| p.fit(mode.0, mode.1));
                         // A different trusted device cannot claim this display by copying the id.
                         let cid = format!("{pin}/{client_id}");
                         conn.punch_key = Some(punch);
@@ -920,7 +960,7 @@ impl Server {
                         conn.session = Some(session);
                         conn.client_id = Some(cid);
                         conn.mode = Some(mode);
-                        self.ensure_display(id, video);
+                        self.ensure_display(id, video, primary);
                     }
                     Err(e) => self.fail_conn(id, &e.to_string()),
                 }

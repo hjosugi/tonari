@@ -4,6 +4,7 @@ use std::net::UdpSocket;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -20,6 +21,7 @@ pub enum ReceiverEvent {
 pub struct Counters {
     pub frames: AtomicU64,
     pub bytes: AtomicU64,
+    last_frame_us: AtomicU64,
 }
 
 pub struct Receiver {
@@ -27,6 +29,7 @@ pub struct Receiver {
     pub sink: gst::Element,
     pub counters: Arc<Counters>,
     _bus_watch: gst::bus::BusWatchGuard,
+    recovery: Option<glib::SourceId>,
 }
 
 pub fn pick_decoder(c: Codec) -> anyhow::Result<&'static str> {
@@ -131,9 +134,20 @@ impl Receiver {
             .unwrap()
             .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 if let Some(gst::PadProbeData::Buffer(buf)) = &info.data {
-                    c.frames.fetch_add(1, Ordering::Relaxed);
                     c.bytes.fetch_add(buf.size() as u64, Ordering::Relaxed);
                 }
+                gst::PadProbeReturn::Ok
+            });
+        // Only count frames which actually reached the decoder output.
+        let c = counters.clone();
+        pipeline
+            .by_name("dec")
+            .and_then(|dec| dec.static_pad("src"))
+            .ok_or_else(|| anyhow::anyhow!("no decoder output"))?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                c.frames.fetch_add(1, Ordering::Relaxed);
+                c.last_frame_us
+                    .store(glib::monotonic_time() as u64, Ordering::Relaxed);
                 gst::PadProbeReturn::Ok
             });
         let sink = pipeline
@@ -156,7 +170,21 @@ impl Receiver {
             }
             glib::ControlFlow::Continue
         })?;
+        // A lost keyframe (including the first one) can leave the
+        // depayloader waiting indefinitely. Even a static screen gets
+        // keepalives every 100 ms. Retry without tearing down the session.
+        let c = counters.clone();
+        let mut last_request = glib::monotonic_time() as u64;
+        let recovery = glib::timeout_add_local(Duration::from_millis(100), move || {
+            let now = glib::monotonic_time() as u64;
+            if needs_refresh(now, c.last_frame_us.load(Ordering::Relaxed), last_request) {
+                last_request = now;
+                on_event(ReceiverEvent::KeyframeNeeded);
+            }
+            glib::ControlFlow::Continue
+        });
         Ok(Receiver {
+            recovery: Some(recovery),
             pipeline,
             sink,
             counters,
@@ -179,6 +207,26 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
+        if let Some(source) = self.recovery.take() {
+            source.remove();
+        }
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+fn needs_refresh(now: u64, last_frame: u64, last_request: u64) -> bool {
+    now.saturating_sub(last_frame.max(last_request)) >= 500_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_refresh;
+    #[test]
+    fn refresh_only_after_stall_and_rate_limited() {
+        assert!(!needs_refresh(600_000, 200_000, 0));
+        assert!(needs_refresh(700_000, 200_000, 0));
+        assert!(!needs_refresh(800_000, 200_000, 700_000));
+        assert!(needs_refresh(1_200_000, 0, 700_000));
+        assert!(!needs_refresh(1_200_000, 1_200_001, 700_000));
     }
 }

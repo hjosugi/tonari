@@ -14,7 +14,8 @@ use crate::crypto::{Control, Opener, Sealer};
 use crate::net::{self, Outbox};
 use crate::proto::{self, LineReader, Msg};
 
-const PUNCH_FAST: Duration = Duration::from_millis(200);
+// The first datagram can arrive before Hello establishes the UDP keys.
+const PUNCH_FAST: Duration = Duration::from_millis(40);
 const PUNCH_SLOW: Duration = Duration::from_secs(2);
 const PING_EVERY: Duration = Duration::from_secs(1);
 const DEAD_AFTER: Duration = Duration::from_secs(4);
@@ -36,6 +37,7 @@ pub enum LinkEvent {
 }
 
 pub struct Hello {
+    pub mirror: bool,
     pub width: u32,
     pub height: u32,
     pub refresh: f64,
@@ -63,6 +65,7 @@ struct Inner {
     rtt_ms: Option<f64>,
     closed: bool,
     ready: bool,
+    allow_mirror: bool,
 }
 
 /// One attempt to talk to a server. Cheap to clone.
@@ -124,6 +127,7 @@ impl Link {
                 rtt_ms: None,
                 closed: false,
                 ready: false,
+                allow_mirror: false,
             })),
             on_event: Rc::new(on_event),
         };
@@ -240,7 +244,18 @@ impl Link {
     fn handle(&self, msg: Msg) {
         let mut events = Vec::new();
         match msg {
-            Msg::Welcome { v, nonce, udp } => {
+            Msg::Welcome {
+                v,
+                nonce,
+                udp,
+                allow_mirror,
+            } => {
+                // Older servers ignore unknown fields. Never send a mirror
+                // request to one that might silently add a virtual monitor.
+                if self.inner.borrow().hello.mirror && !allow_mirror {
+                    self.close("mirror unavailable: update the server and enable [server] allow_mirror = true");
+                    return;
+                }
                 if v != proto::PROTOCOL_VERSION {
                     self.close(&format!(
                         "server speaks protocol {v}, this client {}",
@@ -262,12 +277,14 @@ impl Link {
                 };
                 let hello = {
                     let mut i = self.inner.borrow_mut();
+                    i.allow_mirror = allow_mirror;
                     i.punch_key = Some(punch_key);
                     i.video = Some(video);
                     i.nonce = Some(nonce);
                     i.udp_port = udp;
                     Msg::Hello {
                         v: proto::PROTOCOL_VERSION,
+                        mirror: i.hello.mirror,
                         w: i.hello.width,
                         h: i.hello.height,
                         hz: i.hello.refresh,
@@ -281,7 +298,19 @@ impl Link {
                 self.punch_now();
                 self.set_punch_interval(PUNCH_FAST);
             }
-            Msg::Ready { codec, w, h } => {
+            Msg::Ready {
+                codec,
+                w,
+                h,
+                mirror,
+            } => {
+                if self.inner.borrow().hello.mirror && !mirror {
+                    self.close("server did not confirm mirror mode");
+                    return;
+                }
+                if mirror {
+                    log::info!("mirroring the primary monitor");
+                }
                 let video = self.inner.borrow_mut().video.take();
                 let Some(video) = video else {
                     self.close("unexpected ready");
@@ -396,6 +425,10 @@ impl Link {
     pub fn is_ready(&self) -> bool {
         let i = self.inner.borrow();
         i.ready && !i.closed
+    }
+
+    pub fn allows_mirror(&self) -> bool {
+        self.inner.borrow().allow_mirror
     }
 
     pub fn rtt_ms(&self) -> Option<f64> {

@@ -91,6 +91,7 @@ pub enum Hotkey {
     Quit,
     Fullscreen,
     Stats,
+    Mirror,
 }
 
 // evdev codes of the hotkey letters. Physical keys, so the shortcuts sit in
@@ -99,6 +100,7 @@ pub const KEY_Q: u32 = 16;
 pub const KEY_S: u32 = 31;
 pub const KEY_D: u32 = 32;
 pub const KEY_X: u32 = 45;
+pub const KEY_M: u32 = 50;
 
 /// Ctrl+Alt+Shift+<key>, the same family of shortcuts Moonlight uses.
 pub fn hotkey(evdev_code: u32, ctrl: bool, alt: bool, shift: bool) -> Option<Hotkey> {
@@ -110,6 +112,7 @@ pub fn hotkey(evdev_code: u32, ctrl: bool, alt: bool, shift: bool) -> Option<Hot
         KEY_Q => Some(Hotkey::Quit),
         KEY_X => Some(Hotkey::Fullscreen),
         KEY_S => Some(Hotkey::Stats),
+        KEY_M => Some(Hotkey::Mirror),
         _ => None,
     }
 }
@@ -198,6 +201,7 @@ mod tests {
 
     #[test]
     fn hotkeys() {
+        assert_eq!(hotkey(KEY_M, true, true, true), Some(Hotkey::Mirror));
         assert_eq!(hotkey(KEY_D, true, true, true), Some(Hotkey::Local));
         assert_eq!(hotkey(KEY_Q, true, true, true), Some(Hotkey::Quit));
         assert_eq!(hotkey(KEY_X, true, true, true), Some(Hotkey::Fullscreen));

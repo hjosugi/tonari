@@ -35,6 +35,8 @@ pub enum Msg {
         hz: f64,
         #[serde(default)]
         id: String,
+        #[serde(default)]
+        mirror: bool,
     },
     /// Absolute pointer position in stream pixels.
     #[serde(rename = "m")]
@@ -64,9 +66,21 @@ pub enum Msg {
     Bye,
     // server -> client
     #[serde(rename = "welcome")]
-    Welcome { v: u32, nonce: String, udp: u16 },
+    Welcome {
+        v: u32,
+        nonce: String,
+        udp: u16,
+        #[serde(default)]
+        allow_mirror: bool,
+    },
     #[serde(rename = "ready")]
-    Ready { codec: String, w: u32, h: u32 },
+    Ready {
+        codec: String,
+        w: u32,
+        h: u32,
+        #[serde(default)]
+        mirror: bool,
+    },
     #[serde(rename = "pong")]
     Pong { id: u64 },
     #[serde(rename = "error")]
@@ -270,6 +284,7 @@ mod tests {
                 h: 1080,
                 hz: 60.0,
                 id: "abc".into(),
+                mirror: true,
             },
             Msg::Motion { x: 1.5, y: 2.0 },
             Msg::Button { b: 272, p: true },
@@ -285,6 +300,7 @@ mod tests {
             Msg::Bye,
             Msg::Ready {
                 codec: "h264".into(),
+                mirror: true,
                 w: 1920,
                 h: 1080,
             },
@@ -341,7 +357,8 @@ mod tests {
                 w: 800,
                 h: 600,
                 hz: 60.0,
-                id: String::new()
+                id: String::new(),
+                mirror: false
             }]
         );
     }

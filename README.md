@@ -4,10 +4,8 @@
 
 tonari lends the screen, keyboard and mouse of one Linux PC to a GNOME machine
 next to it. The GNOME machine sees an extra monitor, as if a wireless display
-had been plugged in, and the lending PC's keyboard and mouse drive it. It is
-not a remote desktop: no second desktop is mirrored, the monitor is a real one
-from the compositor's point of view, and windows move onto it like onto any
-other screen.
+had been plugged in, and the lending PC's keyboard and mouse drive it. You can
+also mirror the primary screen of the existing session.
 
 ```
  GNOME machine (server)                          the PC next to it (client)
@@ -20,9 +18,29 @@ other screen.
  └──────────────────────────────┘               └──────────────────────────────┘
 ```
 
+## Mirror the primary screen
+
+Update both ends to 0.2.1 or later and pair the devices. On the server add
+`allow_mirror = true` under the existing `[server]` in `~/.config/tonari/config`
+and run `systemctl --user restart tonari.service`. This lets every paired
+client see and control the primary screen.
+
+Run either command on the client.
+
+```sh
+tonari connect e14 --mirror --windowed --no-grab
+tonari connect e14 --mirror --size 1280x720   # downscale the video on the GPU
+```
+
+**Ctrl+Alt+Shift+M** reconnects in the other mode. Switching to mirror removes
+the virtual output and moves its windows to another monitor. Mirroring preserves
+the server's resolution and refresh rate. The stream fits inside the requested
+size and keeps its aspect ratio. Reconnect after changing the monitor layout.
+An idle desktop sends fewer frames.
+
 ## What makes it feel local
 
-- **The monitor is created on demand.** When a client connects, mutter adds a
+- **Extended mode creates a monitor on demand.** When a client connects, mutter adds a
   virtual monitor of exactly the client's resolution and refresh rate; when it
   leaves, the monitor goes away. A dropped connection keeps the monitor for a
   grace period (20 s) so a Wi-Fi hiccup does not shuffle your windows.
@@ -199,7 +217,8 @@ monitor. Arrange it in the server's display settings like any other monitor.
 | keys (client) | action |
 |---|---|
 | Ctrl+Alt+Shift+D | back to this PC (minimize; video pauses, the monitor stays) |
-| Ctrl+Alt+Shift+Q | disconnect and remove the monitor |
+| Ctrl+Alt+Shift+Q | disconnect |
+| Ctrl+Alt+Shift+M | switch between extended and mirror mode |
 | Ctrl+Alt+Shift+X | toggle fullscreen |
 | Ctrl+Alt+Shift+S | show frame rate, bitrate and round trip time |
 | Super+Esc | GNOME: give system shortcuts back to the local desktop |
@@ -220,6 +239,9 @@ under `[client]` or `[server]`:
 | `[client] monitor` | 0 | local monitor to use |
 | `[client] size`, `refresh` | the local monitor's | remote monitor mode, e.g. `2560x1440` |
 | `[client] windowed`, `grab_shortcuts`, `stats` | false, true, false | |
+| `[client] mirror` | false | request a mirror on connect |
+| `[server] allow_mirror` | false | let paired clients request a mirror |
+| `[server] mirror` | false | always share the primary screen |
 | `[server] listen`, `port` | 0.0.0.0, 7290 | TCP for control, UDP for video, same port |
 | `[server] allow` | | extra networks, e.g. `192.168.1.0/24` |
 | `[server] bitrate` | 20000 | kbit/s, CBR |
@@ -297,6 +319,7 @@ GStreamer and VA-API.
 cargo test
 cargo test --release packet_cost -- --ignored --nocapture
 cargo build --release --bins --examples
+TONARI_E2E_MIRROR=1 scripts/e2e.sh  # mirror, pointer scaling, mode switching
 scripts/e2e.sh     # nested headless mutter: monitor, video, input, latency
 ```
 

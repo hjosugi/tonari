@@ -4,6 +4,8 @@
 #
 #   scripts/e2e.sh [path/to/tonari]
 #
+#   TONARI_E2E_MIRROR=1 scripts/e2e.sh   # share an existing 1080p output at 720p
+#
 # Needs mutter and a VA-API capable GPU. Build first:
 #   cargo build --release --bins --examples
 set -euo pipefail
@@ -25,7 +27,15 @@ echo "work dir: $WORK"
 # Keep the nested session away from the real one.
 unset DISPLAY
 export WAYLAND_DISPLAY=tonari-e2e-$$ GTK_A11Y=none
-mutter --headless --wayland --no-x11 --wayland-display="$WAYLAND_DISPLAY" >"$WORK/mutter.log" 2>&1 &
+outputs=()
+server_args=()
+client_args=()
+if [[ ${TONARI_E2E_MIRROR:-0} == 1 ]]; then
+    outputs=(--virtual-monitor 1920x1080)
+    server_args=(--allow-mirror)
+    client_args=(--mirror)
+fi
+mutter "${outputs[@]}" --headless --wayland --no-x11 --wayland-display="$WAYLAND_DISPLAY" >"$WORK/mutter.log" 2>&1 &
 for _ in $(seq 50); do
     gdbus introspect --session --dest org.gnome.Mutter.RemoteDesktop --object-path /org/gnome/Mutter/RemoteDesktop >/dev/null 2>&1 && break
     sleep 0.1
@@ -38,23 +48,32 @@ server_pin=$(XDG_CONFIG_HOME="$WORK/server" "$TONARI" identity)
 printf '[peers]\n127.0.0.1 = %s\n' "$server_pin" > "$WORK/client/tonari/config"
 printf '[server]\naudit = file\nclients = %s\n' "$client_pin" > "$WORK/server/tonari/config"
 
-XDG_CONFIG_HOME="$WORK/server" GST_DEBUG=${TONARI_E2E_GST_DEBUG:-1} "$TONARI" -vv serve --listen 127.0.0.1 --allow 127.0.0.1 --port "$PORT" --grace 30 >"$WORK/server.log" 2>&1 &
+XDG_CONFIG_HOME="$WORK/server" GST_DEBUG=${TONARI_E2E_GST_DEBUG:-1} "$TONARI" -vv serve "${server_args[@]}" --listen 127.0.0.1 --allow 127.0.0.1 --port "$PORT" --grace 30 >"$WORK/server.log" 2>&1 &
 sleep 0.5
 
 echo "== reject an unpaired client before creating a monitor"
 mkdir -p "$WORK/stranger/tonari"
 cp "$WORK/client/tonari/config" "$WORK/stranger/tonari/config"
-if XDG_CONFIG_HOME="$WORK/stranger" "$TONARI" probe 127.0.0.1 --port "$PORT" --seconds 3 >"$WORK/stranger.log" 2>&1; then
+if XDG_CONFIG_HOME="$WORK/stranger" "$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --seconds 3 >"$WORK/stranger.log" 2>&1; then
     echo "FAIL: unpaired client accepted"; exit 1
 fi
 grep -q 'TLS handshake failed' "$WORK/server.log" || { echo "FAIL: no TLS rejection"; exit 1; }
 [ ! -s "$WORK/state/tonari/audit.jsonl" ] || { echo "FAIL: unpaired session"; exit 1; }
 
-echo "== 1. video: create the monitor and keep it"
-"$TONARI" probe 127.0.0.1 --port "$PORT" --size 1280x720 --seconds 3 --keep
+if ((${#outputs[@]})); then
+    gdctl show >"$WORK/before"
+else
+    if "$TONARI" probe 127.0.0.1 --mirror --port "$PORT" --seconds 2 >"$WORK/denied.log" 2>&1; then
+        echo "FAIL: mirror without consent"; exit 1
+    fi
+    grep -q "mirror unavailable" "$WORK/denied.log"
+    [ ! -s "$WORK/state/tonari/audit.jsonl" ] || { echo "FAIL: unexpected session"; exit 1; }
+fi
+echo "== 1. video"
+"$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --size 1280x720 --seconds 3 --keep
 
 echo "== GTK client on the nested display"
-GDK_BACKEND=wayland "$TONARI" -v connect 127.0.0.1 --port "$PORT" --size 1280x720 --windowed --no-grab >"$WORK/gtk.log" 2>&1 &
+GDK_BACKEND=wayland "$TONARI" -v connect 127.0.0.1 "${client_args[@]}" --port "$PORT" --size 1280x720 --windowed --no-grab >"$WORK/gtk.log" 2>&1 &
 GTK_PID=$!
 for _ in $(seq 100); do grep -q 'display caps:' "$WORK/gtk.log" && break; sleep 0.1; done
 kill "$GTK_PID" 2>/dev/null || true
@@ -68,7 +87,7 @@ for _ in $(seq 50); do grep -q ready "$WORK/input.log" 2>/dev/null && break; sle
 sleep "${TONARI_E2E_SETTLE:-1}"
 
 echo "== 3. reconnect, send input, save a frame"
-"$TONARI" probe 127.0.0.1 --port "$PORT" --size 1280x720 --seconds 3 --keep --input-test --snapshot "$WORK/frame.png"
+"$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --size 1280x720 --seconds 3 --keep --input-test --snapshot "$WORK/frame.png"
 sleep 0.5
 kill "$LOGGER_PID" 2>/dev/null || true
 
@@ -76,7 +95,7 @@ echo "== 4. latency: an app that paints the clock on every frame"
 GDK_BACKEND=wayland "$LOGGER" "$WORK/clock.log" --clock >"$WORK/clock.out" 2>&1 &
 for _ in $(seq 50); do grep -q ready "$WORK/clock.log" 2>/dev/null && break; sleep 0.1; done
 sleep 1
-"$TONARI" probe 127.0.0.1 --port "$PORT" --size 1280x720 --seconds "${TONARI_E2E_SECONDS:-5}" --latency | tee "$WORK/latency.txt"
+"$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --size 1280x720 --seconds "${TONARI_E2E_SECONDS:-5}" --latency | tee "$WORK/latency.txt"
 sleep 0.5
 
 echo "== input seen by the window"
@@ -89,14 +108,45 @@ done
 grep -q "scroll" "$WORK/input.log" || { echo "FAIL: no scroll"; fail=1; }
 [ -s "$WORK/frame.png" ] || { echo "FAIL: no frame saved"; fail=1; }
 if ! grep -q "^latency (" "$WORK/latency.txt"; then echo "FAIL: no latency samples"; fail=1; fi
-grep -q "removing the virtual monitor" "$WORK/server.log" || { echo "FAIL: monitor not removed after goodbye"; fail=1; }
 audit="$WORK/state/tonari/audit.jsonl"
-for event in connect disconnect monitor_create monitor_remove; do
+events=(monitor_create monitor_remove)
+if ((${#outputs[@]})); then
+    events=(mirror_start mirror_stop)
+    gdctl show >"$WORK/after"
+    cmp "$WORK/before" "$WORK/after"
+    grep -q '^button 1 at 960,540$' "$WORK/input.log" || { echo "FAIL: mirror input scaling"; fail=1; }
+    grep -q '1280x720' "$WORK/latency.txt" || { echo "FAIL: mirror downscaling"; fail=1; }
+    if grep -q 'monitor_create' "$audit"; then echo "FAIL: unexpected virtual monitor"; fail=1; fi
+else
+    grep -q "removing the virtual monitor" "$WORK/server.log" || { echo "FAIL: monitor not removed after goodbye"; fail=1; }
+fi
+for event in connect disconnect "${events[@]}"; do
     grep -Fq "\"event\":\"$event\"" "$audit" || { echo "FAIL: missing $event"; fail=1; }
 done
 grep -Eq '"input_count":[1-9]' "$audit" || { echo "FAIL: no input count"; fail=1; }
 if grep -Eq 'Key \{|Motion \{|"k":|"x":' "$WORK/server.log" "$audit"; then
     echo "FAIL: input contents leaked"; fail=1
+fi
+if ((${#outputs[@]})); then
+    echo "== switch a running GTK client from extended to mirror and back"
+    connect=(connect 127.0.0.1 --port "$PORT" --size 1280x720 --windowed --no-grab)
+    GDK_BACKEND=wayland "$TONARI" "${connect[@]}" >"$WORK/switch.log" 2>&1 &
+    GTK_PID=$!
+    for count in 1 2 3; do
+        for _ in $(seq 100); do
+            if [[ $(grep -c 'display caps:' "$WORK/switch.log") -ge $count ]]; then break; fi
+            sleep 0.1
+        done
+        [[ $(grep -c 'display caps:' "$WORK/switch.log") -ge $count ]] || { echo "FAIL: switch $count"; exit 1; }
+        case $count in
+          1) GDK_BACKEND=wayland "$TONARI" "${connect[@]}" --mirror ;;
+          2) GDK_BACKEND=wayland "$TONARI" "${connect[@]}" ;;
+        esac
+    done
+    kill "$GTK_PID"
+    wait "$GTK_PID"
+    [[ $(grep -c 'mirroring the primary monitor' "$WORK/switch.log") == 1 ]]
+    [[ $(grep -c 'monitor_create' "$audit") == 2 ]]
 fi
 if [ $fail = 0 ]; then echo "e2e: ok"; else echo "e2e: FAILED (logs in $WORK)"; fi
 exit $fail

@@ -29,6 +29,8 @@ pub enum Event {
     Connect,
     MonitorCreate,
     MonitorRemove,
+    MirrorStart,
+    MirrorStop,
     Disconnect,
 }
 
