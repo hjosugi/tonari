@@ -52,8 +52,8 @@ An idle desktop sends fewer frames.
   windows releases keys and restores local shortcuts. Click again to resume.
 - **Short pipeline.** GPU capture (DMA-BUF) → VA-API encode with no B-frames,
   one reference frame and a small buffer → RTP over UDP → VA-API decode →
-  DMA-BUF straight into GTK and the compositor. No jitter buffer; a lost packet
-  triggers a keyframe request instead of waiting.
+  DMA-BUF straight into GTK and the compositor. In-order packets go straight
+  to the decoder. The receiver waits briefly only when it detects a gap.
 
 ## Measured latency
 
@@ -262,6 +262,24 @@ in fullscreen. Escape cancels changes.
   preferences, which override `[client]` defaults. Use `--extend` to override
   a saved mirror preference.
 
+### Video and network settings
+
+With both ends on 0.4.1 or later, open the gear → **映像と通信** and save
+changes without reconnecting. Older hosts still benefit from local reordering.
+
+- Set a per-host bitrate cap, for example 5 or 8 Mbit/s on busy Wi-Fi.
+  The server's limit always applies. Adaptive mode lowers the encoder target
+  after sustained high round trips or repeated recovery requests, then raises
+  it gradually on a stable link. Live rate changes require encoder support.
+- For gaps of up to 16 packets, the receiver can request missing video over
+  TLS. The host caches the last 128 sealed datagrams for this connection and
+  resends any one at most once within 150 ms. The receiver budgets 16 ms to
+  fill the gap, requests a keyframe on failure, and discards late arrivals.
+- Fast pointer motion is coalesced before encryption. A click or keystroke
+  immediately flushes the latest coordinates before the event.
+
+### Clipboard
+
 To exchange clipboard data, update both ends to 0.3.0 or later. Set
 `clipboard = true` in `[server]`, run `systemctl --user restart tonari.service`
 and enable **クリップボードを共有** in client settings. You can also start
@@ -294,7 +312,10 @@ under `[client]` or `[server]`:
 | `[server] mirror` | false | always share the primary screen |
 | `[server] listen`, `port` | 0.0.0.0, 7290 | TCP for control, UDP for video, same port |
 | `[server] allow` | | extra networks, e.g. `192.168.1.0/24` |
-| `[server] bitrate` | 20000 | kbit/s, CBR |
+| `[server] bitrate` | 20000 | maximum video bitrate in kbit/s |
+| `[server] adaptive_bitrate` | true | false or `serve --fixed-bitrate` locks the rate and disables viewer caps |
+| `[client] max_bitrate` | 0 | per-host cap in kbit/s, 0 uses the server limit |
+| `[client] adaptive_bitrate`, `repair` | true, true | adjust bitrate and request missing packets |
 | `[server] codec` | h264 | or h265 |
 | `[server] grace` | 20 | seconds a monitor waits for its client to return |
 | `[server] max_clients` | 4 | one monitor per client |
@@ -355,11 +376,12 @@ GStreamer and VA-API.
 
 - `tonari doctor` on both machines.
 - `tonari probe HOST` connects without a window and prints frame rate, bitrate
-  and round trip time; `--snapshot frame.png` saves what the monitor shows.
+  and round trip times (median, p95, max), recovered packets and remaining gaps.
+  Use `--snapshot frame.png` to save what the monitor shows.
 - Server logs: `journalctl --user -u tonari -f`; more detail with
   `tonari -vv serve`.
-- Picture freezes for a moment now and then on Wi-Fi: packets were lost and
-  the client waited for a keyframe. Lower `bitrate`, move to 5 GHz or a cable,
+- For occasional freezes on Wi-Fi, check the recovery counts and enable
+  adaptive rate control and packet repair. Lower the cap, try 5 GHz or a cable,
   and make sure `net.core.rmem_max` is at least 2 MiB on the client (doctor
   checks).
 

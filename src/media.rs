@@ -10,9 +10,110 @@
 //!   frame and a small coded picture buffer, so each frame leaves as soon as
 //!   it is encoded and keyframes do not arrive as one long burst; RTP packets
 //!   fit a 1280-byte tunnel MTU (WireGuard/Tailscale).
-//! - receiver: no jitter buffer; after a loss the depayloader drops data until
-//!   the next keyframe and asks for one; the VA-API decoder hands DMA-BUFs to
+//! - receiver: only wait on a sequence gap. After unrecoverable loss, wait for
+//!   a fresh keyframe; the VA-API decoder hands DMA-BUFs to
 //!   GTK, and the sink draws a frame as soon as it arrives.
+
+use std::time::{Duration, Instant};
+
+/// Adapt the per-display CBR target, never the size or lifetime of the monitor.
+pub struct RateControl {
+    ceiling: u32,
+    limit: u32,
+    adaptive: bool,
+    changed: bool,
+    current: u32,
+    baseline: Option<u32>,
+    losses: u8,
+    congested: u8,
+    stable: u8,
+    sampled: Instant,
+}
+
+impl RateControl {
+    pub fn new(limit: u32) -> Self {
+        Self {
+            ceiling: limit,
+            limit,
+            adaptive: true,
+            changed: false,
+            current: limit,
+            baseline: None,
+            losses: 0,
+            congested: 0,
+            stable: 0,
+            sampled: Instant::now(),
+        }
+    }
+
+    pub fn configure(&mut self, max_kbps: u32, adaptive: bool) {
+        let limit = if max_kbps == 0 {
+            self.ceiling
+        } else {
+            max_kbps.clamp(500, self.ceiling)
+        };
+        if self.limit != limit || self.adaptive != adaptive {
+            self.limit = limit;
+            self.adaptive = adaptive;
+            self.changed = true;
+        }
+    }
+
+    pub fn loss(&mut self) {
+        self.losses = self.losses.saturating_add(1);
+    }
+
+    // Feedback arrives with the regular one-second ping. A single slow
+    // sample is not a reason to change the encoder's rate.
+    pub fn sample(&mut self, now: Instant, rtt_ms: Option<u32>) -> Option<u32> {
+        if now.duration_since(self.sampled) < Duration::from_millis(800) {
+            return None;
+        }
+        self.sampled = now;
+        if std::mem::take(&mut self.changed) {
+            self.congested = 0;
+            self.stable = 0;
+            self.losses = 0;
+            self.current = self.limit;
+            return Some(self.current);
+        }
+        if !self.adaptive {
+            return None;
+        }
+        let late = rtt_ms.is_some_and(|ms| {
+            let base = self.baseline.get_or_insert(ms);
+            *base = ms.min(*base);
+            ms > base.saturating_add(30)
+        });
+        let losses = std::mem::take(&mut self.losses);
+        if late || losses >= 3 {
+            self.congested += 1;
+            self.stable = 0;
+        } else {
+            self.congested = 0;
+            self.stable = if losses == 0 {
+                self.stable.saturating_add(1)
+            } else {
+                0
+            };
+        }
+        let next = if self.congested >= 2 {
+            self.congested = 0;
+            let floor = (self.limit / 4).max(1500).min(self.limit);
+            (self.current * 3 / 4).max(floor)
+        } else if self.stable >= 5 {
+            self.stable = 0;
+            (self.current + self.limit / 10).min(self.limit)
+        } else {
+            return None;
+        };
+        if next == self.current {
+            return None;
+        }
+        self.current = next;
+        Some(next)
+    }
+}
 
 pub const RTP_PT: u32 = 96;
 pub const RTP_MTU: u32 = 1200;
@@ -138,6 +239,59 @@ pub fn receiver_description(c: Codec, decoder: &str, sink: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_needs_sustained_pressure_and_recovers_gradually() {
+        let mut rate = RateControl::new(10000);
+        let start = rate.sampled;
+        let at = |sec| start + Duration::from_secs(sec);
+        for (sec, rtt) in [(1, 5), (2, 130), (3, 7), (4, 90)] {
+            assert_eq!(rate.sample(at(sec), Some(rtt)), None);
+        }
+        assert_eq!(rate.sample(at(4), Some(140)), None);
+        assert_eq!(rate.sample(at(5), Some(70)), Some(7500));
+        for sec in 6..10 {
+            assert_eq!(rate.sample(at(sec), Some(6)), None);
+        }
+        assert_eq!(rate.sample(at(10), Some(6)), Some(8500));
+        for sec in 11..40 {
+            for _ in 0..3 {
+                rate.loss();
+            }
+            rate.sample(at(sec), None);
+        }
+        assert_eq!(rate.current, 2500);
+        for sec in 40..120 {
+            rate.sample(at(sec), Some(7));
+        }
+        assert_eq!(rate.current, 10000);
+    }
+
+    #[test]
+    fn live_settings_cannot_exceed_the_server_limit() {
+        let mut rate = RateControl::new(8000);
+        let start = rate.sampled;
+        rate.configure(5000, false);
+        for sec in 1..6 {
+            for _ in 0..5 {
+                rate.loss();
+            }
+            rate.sample(start + Duration::from_secs(sec), Some(100));
+            assert_eq!(rate.current, 5000);
+        }
+        rate.configure(u32::MAX, true);
+        assert_eq!(
+            rate.sample(start + Duration::from_secs(6), None),
+            Some(8000)
+        );
+        rate.configure(1, true);
+        assert_eq!(rate.sample(start + Duration::from_secs(7), None), Some(500));
+        rate.configure(0, true);
+        assert_eq!(
+            rate.sample(start + Duration::from_secs(8), None),
+            Some(8000)
+        );
+    }
 
     #[test]
     fn sender_is_low_latency() {

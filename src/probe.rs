@@ -75,6 +75,7 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
     let o = opts.clone();
     let link = Link::connect(&opts.tls, host_ip, opts.port, hello, move |ev| match ev {
         LinkEvent::Ready {
+            repair,
             codec,
             width,
             height,
@@ -102,9 +103,14 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
                 "fakesink name=sink sync=false"
             };
             let st2 = Rc::downgrade(&st);
-            let receiver = Receiver::new(codec, &udp, video, sink, move |ev| {
+            let receiver = Receiver::new(codec, &udp, video, repair, sink, move |ev| {
                 let Some(s) = st2.upgrade() else { return };
                 match ev {
+                    ReceiverEvent::Repair { first, count } => {
+                        if let Some(l) = &s.borrow().link {
+                            l.send(&Msg::Repair { first, count });
+                        }
+                    }
                     ReceiverEvent::KeyframeNeeded => {
                         let s = s.borrow();
                         if let Some(l) = &s.link {
@@ -139,6 +145,7 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
                 });
             }
         }
+        LinkEvent::RoundTrip(ms) => st.borrow_mut().rtts.push(ms),
         LinkEvent::Layout(..) | LinkEvent::Clipboard(_) | LinkEvent::ClipboardUnavailable => (),
         LinkEvent::ServerError(msg) => eprintln!("server error: {msg}"),
         LinkEvent::Closed(reason) => {
@@ -158,9 +165,6 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
     glib::timeout_add_local(Duration::from_secs(1), move || {
         let mut s = st.borrow_mut();
         let rtt = s.link.as_ref().and_then(Link::rtt_ms);
-        if let Some(r) = rtt {
-            s.rtts.push(r);
-        }
         if let Some((f, b)) = s.receiver.as_ref().map(Receiver::take_stats) {
             s.frames += f;
             s.bytes += b;
@@ -197,6 +201,7 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
         // for the remaining frames, including probes lasting just one second.
         let mut state = st.borrow_mut();
         if let Some(receiver) = state.receiver.take() {
+            println!("video recovery: {}", receiver.recovery_stats());
             let (frames, bytes) = receiver.take_stats();
             state.frames += frames;
             state.bytes += bytes;
@@ -213,8 +218,9 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
         let mut v = s.rtts.clone();
         v.sort_by(f64::total_cmp);
         format!(
-            "median {:.1} ms, max {:.1} ms",
+            "median {:.1} ms, p95 {:.1} ms, max {:.1} ms",
             v[v.len() / 2],
+            v[(v.len() * 95).div_ceil(100) - 1],
             v[v.len() - 1]
         )
     };

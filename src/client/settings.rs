@@ -61,7 +61,7 @@ fn save(opts: &super::ConnectOptions) -> anyhow::Result<()> {
         .size
         .map_or_else(|| "auto".into(), |(w, h)| format!("{w}x{h}"));
     let text = format!(
-        "[client]\nsize = {size}\nmirror = {}\nedge_switch = {}\nedge_position = {}\nwindowed = {}\ngrab_shortcuts = {}\nlocal_cursor = {}\nclipboard = {}\nreconnect = {}\nstats = {}\n",
+        "[client]\nsize = {size}\nmirror = {}\nedge_switch = {}\nedge_position = {}\nwindowed = {}\ngrab_shortcuts = {}\nlocal_cursor = {}\nclipboard = {}\nreconnect = {}\nstats = {}\nrepair = {}\nadaptive_bitrate = {}\nmax_bitrate = {}\n",
         opts.mirror,
         opts.edge,
         opts.side.map_or("auto", |s| s.name()),
@@ -70,7 +70,10 @@ fn save(opts: &super::ConnectOptions) -> anyhow::Result<()> {
         opts.local_cursor,
         opts.clipboard,
         opts.reconnect,
-        opts.stats
+        opts.stats,
+        opts.repair,
+        opts.adaptive,
+        opts.max_kbps
     );
     std::fs::create_dir_all(config::state_dir())?;
     gio::File::for_path(config::view_path(&opts.host, opts.port)).replace_contents(
@@ -196,6 +199,48 @@ pub(super) fn show(this: &Shared) {
     );
     let full = check("全画面で表示", parent.is_fullscreen());
     let stats = check("フレームレートと通信状況を表示", c.stats.is_visible());
+    heading("映像と通信");
+    let mut caps = vec![0, 3000, 5000, 8000, 10000, 15000, 20000, 30000];
+    if !caps.contains(&opts.max_kbps) {
+        caps.push(opts.max_kbps);
+        caps.sort_unstable();
+    }
+    let names: Vec<_> = caps
+        .iter()
+        .map(|&cap| {
+            if cap == 0 {
+                String::from("接続先の上限を使う")
+            } else {
+                format!("上限 {} Mbit/s", f64::from(cap) / 1000.)
+            }
+        })
+        .collect();
+    let cap = gtk4::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    cap.set_selected(caps.iter().position(|v| *v == opts.max_kbps).unwrap_or(0) as u32);
+    list.append(&cap);
+    let adaptive = check("混雑時にビットレートを自動調整", opts.adaptive);
+    let repair = check("欠けた映像パケットを再送", opts.repair);
+    if connected && !c.supports_repair {
+        label(
+            "保存した通信設定を使うには、接続先を 0.4.1 以降に更新してください。",
+            "tonari-hint",
+        );
+    } else if connected && c.host_max_kbps == 0 {
+        label(
+            "接続先のビットレートは固定です。再送の設定だけが反映されます。",
+            "tonari-hint",
+        );
+    } else if connected {
+        label(
+            &format!(
+                "接続先の上限は {} Mbit/s です。保存すると接続を維持したまま反映します。",
+                f64::from(c.host_max_kbps) / 1000.
+            ),
+            "tonari-hint",
+        );
+    } else {
+        label("接続先の上限を超える値は使用しません。", "tonari-hint");
+    }
     heading("入力と共有");
     let edge = check("画面端から接続先の本体へ移動", opts.edge);
     let sides = [
@@ -276,6 +321,9 @@ pub(super) fn show(this: &Shared) {
                 _ => return fail("幅と高さは 64〜8192 の偶数で指定してください。"),
             }
         };
+        next.max_kbps = caps[cap.selected() as usize];
+        next.adaptive = adaptive.is_active();
+        next.repair = repair.is_active();
         next.mirror = mirror.is_active();
         next.edge = edge.is_active();
         next.side = sides[side.selected() as usize];
@@ -325,6 +373,7 @@ pub(super) fn show(this: &Shared) {
             Client::restart(&this);
         } else {
             let mut c = this.borrow_mut();
+            c.sync_video();
             c.sync_edge();
             c.focus_changed();
         }

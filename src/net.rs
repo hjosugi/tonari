@@ -177,6 +177,10 @@ impl Outbox {
         let _ = i.stream.shutdown(Shutdown::Both);
     }
 
+    pub fn backlogged(&self) -> bool {
+        !self.inner.borrow().pending.is_empty()
+    }
+
     pub fn abort(&self) {
         Self::fail(&mut self.inner.borrow_mut());
     }

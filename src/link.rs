@@ -22,10 +22,13 @@ const DEAD_AFTER: Duration = Duration::from_secs(4);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub enum LinkEvent {
+    RoundTrip(f64),
     /// Video is about to flow to `udp`.
     Ready {
         mirror: bool,
         input_only: bool,
+        max_kbps: u32,
+        repair: bool,
         clipboard: bool,
         cursor: bool,
         codec: String,
@@ -52,7 +55,52 @@ pub struct Hello {
     pub client_id: String,
 }
 
+const MOTION_INTERVAL: Duration = Duration::from_millis(4);
+
+#[derive(Default)]
+struct Motion {
+    last: Option<Instant>,
+    pending: Option<Msg>,
+}
+
+impl Motion {
+    // Merge only adjacent positions for the same display. Every click, key,
+    // scroll and target switch is a barrier, even when TCP is backed up.
+    fn enqueue(&mut self, msg: &Msg, now: Instant, backlogged: bool) -> Option<Msg> {
+        let motion = matches!(msg, Msg::Motion { .. } | Msg::PrimaryMotion { .. });
+        let compatible = self
+            .pending
+            .as_ref()
+            .is_none_or(|p| std::mem::discriminant(p) == std::mem::discriminant(msg));
+        let previous = if motion && compatible {
+            None
+        } else {
+            self.pending.take()
+        };
+        if motion {
+            if compatible
+                && (backlogged
+                    || self
+                        .last
+                        .is_some_and(|t| now.duration_since(t) < MOTION_INTERVAL))
+            {
+                self.pending = Some(msg.clone());
+            } else {
+                // The timer may be late when the main loop is busy. The new
+                // point replaces a still pending point on the same surface.
+                self.pending = None;
+                self.last = Some(now);
+            }
+        } else {
+            self.last = None;
+        }
+        previous
+    }
+}
+
 struct Inner {
+    motion: Motion,
+    flush_motion: Option<glib::SourceId>,
     server: SocketAddr,
     hello: Hello,
     tcp: TcpStream,
@@ -115,6 +163,8 @@ impl Link {
         let out = Outbox::new(tcp.try_clone()?);
         let link = Link {
             inner: Rc::new(RefCell::new(Inner {
+                motion: Motion::default(),
+                flush_motion: None,
                 server,
                 hello,
                 tcp,
@@ -294,6 +344,7 @@ impl Link {
                         v: proto::PROTOCOL_VERSION,
                         mirror: i.hello.mirror,
                         edge: i.hello.edge,
+                        repair: true,
                         w: i.hello.width,
                         h: i.hello.height,
                         hz: i.hello.refresh,
@@ -308,6 +359,8 @@ impl Link {
                 self.set_punch_interval(PUNCH_FAST);
             }
             Msg::Ready {
+                max_kbps,
+                repair,
                 input_only,
                 clipboard,
                 cursor,
@@ -336,6 +389,8 @@ impl Link {
                 self.set_punch_interval(PUNCH_SLOW);
                 match udp {
                     Ok(udp) => events.push(LinkEvent::Ready {
+                        max_kbps,
+                        repair,
                         input_only,
                         mirror,
                         clipboard,
@@ -369,7 +424,9 @@ impl Link {
                 i.last_pong = now;
                 if let Some(pos) = i.pings.iter().position(|(p, _)| *p == id) {
                     let (_, sent) = i.pings.remove(pos);
-                    i.rtt_ms = Some((now - sent).as_secs_f64() * 1000.0);
+                    let ms = (now - sent).as_secs_f64() * 1000.;
+                    i.rtt_ms = Some(ms);
+                    events.push(LinkEvent::RoundTrip(ms));
                 }
             }
             Msg::Error { msg } => {
@@ -427,7 +484,10 @@ impl Link {
                 if i.pings.len() > 16 {
                     i.pings.remove(0);
                 }
-                Some(Msg::Ping { id })
+                Some(Msg::Ping {
+                    id,
+                    rtt_ms: i.rtt_ms.map(|r| r.round() as u32),
+                })
             }
         };
         match msg {
@@ -444,8 +504,32 @@ impl Link {
 
     pub fn send(&self, msg: &Msg) {
         let mut i = self.inner.borrow_mut();
-        if !i.closed {
+        if i.closed {
+            return;
+        }
+        let backlog = i.tls.backlogged();
+        if let Some(previous) = i.motion.enqueue(msg, Instant::now(), backlog) {
+            i.tls.send(&proto::encode(&previous));
+        }
+        if i.motion.pending.is_none() {
             i.tls.send(&proto::encode(msg));
+        } else if i.flush_motion.is_none() {
+            let weak = Rc::downgrade(&self.inner);
+            i.flush_motion = Some(glib::timeout_add_local(MOTION_INTERVAL, move || {
+                let Some(inner) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                let mut i = inner.borrow_mut();
+                if i.motion.pending.is_some() && i.tls.backlogged() {
+                    return glib::ControlFlow::Continue;
+                }
+                if let Some(msg) = i.motion.pending.take() {
+                    i.motion.last = Some(Instant::now());
+                    i.tls.send(&proto::encode(&msg));
+                }
+                i.flush_motion = None;
+                glib::ControlFlow::Break
+            }));
         }
     }
 
@@ -481,6 +565,10 @@ impl Link {
                 i.tls.send(&proto::encode(&Msg::Bye));
             }
             i.closed = true;
+            if let Some(timer) = i.flush_motion.take() {
+                timer.remove();
+            }
+            i.motion.pending = None;
             for s in i.sources.drain(..) {
                 s.remove();
             }
@@ -503,4 +591,50 @@ impl Link {
 
 const fn libc_einprogress() -> i32 {
     115
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_rate_motion_keeps_last_point_before_click_or_key() {
+        let mut m = Motion::default();
+        let t = Instant::now();
+        let at = |n| Msg::Motion { x: n as f64, y: 0. };
+        let click = Msg::Button { b: 272, p: true };
+        assert_eq!(m.enqueue(&at(0), t, false), None);
+        assert!(m.pending.is_none());
+        for n in 1..1000 {
+            assert_eq!(m.enqueue(&at(n), t, false), None);
+        }
+        assert_eq!(m.enqueue(&click, t, false), Some(at(999)));
+        assert!(m.pending.is_none());
+        m.enqueue(&at(2), t, true);
+        m.enqueue(&at(4), t, true);
+        assert_eq!(
+            m.enqueue(&Msg::Key { k: 42, p: false }, t, true),
+            Some(at(4))
+        );
+        assert!(m.pending.is_none());
+    }
+
+    #[test]
+    fn motion_never_crosses_displays_or_overwrites_newer_input() {
+        let mut m = Motion::default();
+        let t = Instant::now();
+        let a = Msg::Motion { x: 1., y: 3. };
+        let b = Msg::PrimaryMotion { x: 8., y: 0. };
+        m.enqueue(&a, t, true);
+        assert_eq!(m.enqueue(&b, t, false), Some(a));
+        assert!(m.pending.is_none());
+        m.enqueue(&b, t, false);
+        assert!(m.pending.is_some());
+        m.enqueue(
+            &Msg::PrimaryMotion { x: 9., y: 1. },
+            t + MOTION_INTERVAL,
+            false,
+        );
+        assert!(m.pending.is_none());
+    }
 }

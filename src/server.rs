@@ -43,6 +43,7 @@ pub struct ServeOptions {
     pub allow: Vec<Network>,
     pub codec: Codec,
     pub bitrate_kbps: u32,
+    pub adaptive_bitrate: bool,
     pub target_usage: u32,
     pub grace_secs: u32,
     pub max_clients: usize,
@@ -50,6 +51,7 @@ pub struct ServeOptions {
 
 struct Conn {
     edge: bool,
+    repair: bool,
     clipboard: Option<crate::clipboard::Host>,
     session: Option<Session>,
     inputs: u64,
@@ -77,6 +79,7 @@ impl Conn {
 struct Route {
     addr: Option<SocketAddr>,
     video: Sealer,
+    cache: Option<crate::repair::Cache>,
     last_packet: Instant,
     recovering: bool,
     failed: bool,
@@ -104,6 +107,7 @@ struct Display {
     /// Frames are dropped at the source while this is set.
     hold: Arc<AtomicBool>,
     enc: Option<gst::Element>,
+    rate: media::RateControl,
     route: Arc<Mutex<Option<Route>>>,
     ready: bool,
     activity: Activity,
@@ -164,6 +168,21 @@ impl Display {
                 r.last_packet = Instant::now();
             }
             self.force_keyframe(true);
+        }
+    }
+
+    fn adjust_rate(&mut self, rtt_ms: Option<u32>) {
+        let Some(enc) = &self.enc else { return };
+        if let Some(rate) = self.rate.sample(Instant::now(), rtt_ms) {
+            // Older VA drivers may not support live changes. Do not restart
+            // the pipeline or interrupt the user's display in that case.
+            if enc
+                .find_property("bitrate")
+                .is_some_and(|p| p.flags().contains(gst::PARAM_FLAG_MUTABLE_PLAYING))
+            {
+                enc.set_property("bitrate", rate);
+                log::info!("adaptive video bitrate: {rate} kbit/s");
+            }
         }
     }
 
@@ -356,6 +375,7 @@ impl Server {
             };
             let conn = Conn {
                 edge: false,
+                repair: false,
                 clipboard: None,
                 session: None,
                 inputs: 0,
@@ -635,6 +655,7 @@ impl Server {
             return;
         };
         let edge = conn.edge;
+        let repair = conn.repair;
         let Some(session) = conn.session.clone() else {
             return;
         };
@@ -649,6 +670,7 @@ impl Server {
             self.close_conn(other, "replaced by a new connection", false);
         }
         let route = Some(Route {
+            cache: repair.then(crate::repair::Cache::default),
             addr: None,
             video,
             last_packet: Instant::now(),
@@ -669,6 +691,7 @@ impl Server {
                 d.session = session;
                 d.conn = Some(id);
                 d.activity = Activity::Video;
+                d.rate.configure(0, true);
                 *d.route.lock().unwrap() = route;
                 d.apply();
                 self.maybe_ready(id);
@@ -755,6 +778,7 @@ impl Server {
                         bus_watch: None,
                         hold: Arc::new(AtomicBool::new(true)),
                         enc: None,
+                        rate: media::RateControl::new(self.opts.bitrate_kbps),
                         route: Arc::new(Mutex::new(route)),
                         ready: false,
                         activity: Activity::Video,
@@ -821,6 +845,9 @@ impl Server {
                         r.last_packet = Instant::now();
                         r.recovering = false;
                         let _ = socket.send_to(&packet, addr);
+                        if let Some(cache) = &mut r.cache {
+                            cache.insert(packet, r.last_packet);
+                        }
                     }
                     Err(_) => {
                         r.failed = true;
@@ -932,6 +959,16 @@ impl Server {
         }
         conn.sent_ready = true;
         conn.send(&Msg::Ready {
+            max_kbps: if self.opts.adaptive_bitrate
+                && d.enc.as_ref().is_some_and(|e| {
+                    e.find_property("bitrate")
+                        .is_some_and(|p| p.flags().contains(gst::PARAM_FLAG_MUTABLE_PLAYING))
+                }) {
+                self.opts.bitrate_kbps
+            } else {
+                0
+            },
+            repair: conn.repair,
             cursor: true,
             input_only: d.mirror || d.vm.as_ref().and_then(Monitor::physical).is_some(),
             clipboard: self.opts.clipboard,
@@ -981,6 +1018,7 @@ impl Server {
                 h,
                 hz,
                 id: client_id,
+                repair,
                 mirror,
                 edge,
             } => {
@@ -1026,6 +1064,7 @@ impl Server {
                         let mode = primary.as_ref().map_or(mode, |p| p.fit(mode.0, mode.1));
                         // A different trusted device cannot claim this display by copying the id.
                         let cid = format!("{pin}/{client_id}");
+                        conn.repair = repair;
                         conn.edge = edge && self.opts.allow_mirror && primary.is_none();
                         conn.punch_key = Some(punch);
                         log::info!(
@@ -1053,9 +1092,14 @@ impl Server {
                     Err(e) => self.fail_conn(id, &e.to_string()),
                 }
             }
-            Msg::Ping { id: ping } => {
+            Msg::Ping { id: ping, rtt_ms } => {
                 if let Some(conn) = self.conns.get_mut(&id) {
                     conn.send(&Msg::Pong { id: ping });
+                }
+                if self.opts.adaptive_bitrate
+                    && let Some(d) = self.display_of(id).filter(|d| d.video_open)
+                {
+                    d.adjust_rate(rtt_ms);
                 }
             }
             Msg::Bye => {
@@ -1066,8 +1110,33 @@ impl Server {
                 }
                 self.close_conn(id, "goodbye", true);
             }
+            Msg::VideoSettings { max_kbps, adaptive } => {
+                if self.opts.adaptive_bitrate
+                    && let Some(d) = self.display_of(id)
+                {
+                    d.rate.configure(max_kbps, adaptive);
+                }
+            }
+            Msg::Repair { first, count } => {
+                // Only the current connection can reach this cache and its
+                // authenticated UDP destination. Never accept an address here.
+                let Some(d) = self.display_of(id).filter(|d| d.video_open) else {
+                    return;
+                };
+                d.rate.loss();
+                let route = d.route.clone();
+                let mut guard = route.lock().unwrap();
+                if let Some(r) = guard.as_mut()
+                    && let (Some(addr), Some(cache)) = (r.addr, &mut r.cache)
+                {
+                    cache.resend(first, count, Instant::now(), |packet| {
+                        let _ = self.udp.send_to(packet, addr);
+                    });
+                }
+            }
             Msg::Keyframe => {
-                if let Some(d) = self.display_of(id) {
+                if let Some(d) = self.display_of(id).filter(|d| d.video_open) {
+                    d.rate.loss();
                     d.force_keyframe(false);
                 }
             }

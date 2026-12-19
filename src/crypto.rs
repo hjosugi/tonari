@@ -225,6 +225,10 @@ impl Control {
         }
     }
 
+    pub fn backlogged(&self) -> bool {
+        self.0.get_ref().out.backlogged()
+    }
+
     pub fn close(&self) {
         self.0.get_ref().out.close();
     }
@@ -349,6 +353,13 @@ impl Opener {
         self.seen |= 1 << age;
         Some(packet)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_video_pair() -> (Sealer, Opener) {
+    let mut key = [0; 32];
+    openssl::rand::rand_bytes(&mut key).unwrap();
+    (Sealer::new(key).unwrap(), Opener::new(key).unwrap())
 }
 
 #[cfg(test)]

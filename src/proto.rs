@@ -57,6 +57,8 @@ pub enum Msg {
         #[serde(default)]
         edge: bool,
         #[serde(default)]
+        repair: bool,
+        #[serde(default)]
         mirror: bool,
     },
     /// Absolute pointer position in stream pixels.
@@ -79,6 +81,12 @@ pub enum Msg {
     ScrollDiscrete { a: u32, n: i32 },
     #[serde(rename = "kf")]
     Keyframe,
+    /// Per-viewer quality limit in kbit/s. Zero selects the server limit.
+    #[serde(rename = "video-settings")]
+    VideoSettings { max_kbps: u32, adaptive: bool },
+    /// Request a short run of sealed video datagrams from this TLS session.
+    #[serde(rename = "repair")]
+    Repair { first: u32, count: u8 },
     #[serde(rename = "pause")]
     Pause,
     /// Operate the physical display while the local viewer stays minimized.
@@ -87,7 +95,11 @@ pub enum Msg {
     #[serde(rename = "resume")]
     Resume,
     #[serde(rename = "ping")]
-    Ping { id: u64 },
+    Ping {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rtt_ms: Option<u32>,
+    },
     /// Remove the virtual monitor now instead of after the grace period.
     #[serde(rename = "bye")]
     Bye,
@@ -111,6 +123,10 @@ pub enum Msg {
         cursor: bool,
         #[serde(default)]
         input_only: bool,
+        #[serde(default)]
+        max_kbps: u32,
+        #[serde(default)]
+        repair: bool,
         #[serde(default)]
         mirror: bool,
     },
@@ -332,6 +348,7 @@ mod tests {
                 hz: 60.0,
                 id: "abc".into(),
                 edge: true,
+                repair: true,
                 mirror: true,
             },
             Msg::Motion { x: 1.5, y: 2.0 },
@@ -344,6 +361,14 @@ mod tests {
             },
             Msg::ScrollDiscrete { a: 0, n: -1 },
             Msg::Keyframe,
+            Msg::Repair {
+                first: 38,
+                count: 2,
+            },
+            Msg::VideoSettings {
+                max_kbps: 8000,
+                adaptive: true,
+            },
             Msg::InputOnly,
             Msg::Pause,
             Msg::Bye,
@@ -352,6 +377,8 @@ mod tests {
                 clipboard: true,
                 cursor: true,
                 input_only: true,
+                max_kbps: 10_000,
+                repair: true,
                 mirror: true,
                 w: 1920,
                 h: 1080,
@@ -380,7 +407,10 @@ mod tests {
         assert_eq!(
             r.feed(b"ng\",\"id\":3}\n\n{\"t\":\"future\",\"x\":1}\n")
                 .unwrap(),
-            vec![Msg::Ping { id: 3 }]
+            vec![Msg::Ping {
+                id: 3,
+                rtt_ms: None
+            }]
         );
         assert!(r.feed(b"[1,2]\n").is_err());
         let mut r = LineReader::default();
@@ -411,6 +441,7 @@ mod tests {
                 hz: 60.0,
                 id: String::new(),
                 edge: false,
+                repair: false,
                 mirror: false
             }]
         );

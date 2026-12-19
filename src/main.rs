@@ -17,6 +17,7 @@ mod net;
 mod probe;
 mod proto;
 mod receiver;
+mod repair;
 mod server;
 
 use std::net::IpAddr;
@@ -64,9 +65,12 @@ enum Command {
         /// or 127.0.0.1. Tailscale addresses are always allowed. Repeatable.
         #[arg(long)]
         allow: Vec<Network>,
-        /// Video bitrate in kbit/s
+        /// Maximum video bitrate in kbit/s
         #[arg(long)]
         bitrate: Option<u32>,
+        /// Keep a fixed bitrate even when latency or packet loss increases
+        #[arg(long)]
+        fixed_bitrate: bool,
         /// h264 or h265
         #[arg(long)]
         codec: Option<String>,
@@ -253,6 +257,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             port,
             allow,
             bitrate,
+            fixed_bitrate,
             codec,
             target_usage,
             grace,
@@ -289,6 +294,10 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                     .unwrap_or(proto::DEFAULT_PORT),
                 allow: networks,
                 codec,
+                adaptive_bitrate: !fixed_bitrate
+                    && cfg
+                        .get_parsed("server", "adaptive_bitrate")?
+                        .unwrap_or(true),
                 bitrate_kbps: bitrate
                     .or(cfg.get_parsed("server", "bitrate")?)
                     .unwrap_or(20_000)
@@ -352,6 +361,14 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                 )
             };
             let opts = client::ConnectOptions {
+                repair: cfg.get_parsed("client", "repair")?.unwrap_or(true),
+                adaptive: cfg
+                    .get_parsed("client", "adaptive_bitrate")?
+                    .unwrap_or(true),
+                max_kbps: match cfg.get_parsed("client", "max_bitrate")?.unwrap_or(0u32) {
+                    0 => 0,
+                    n => n.clamp(500, 500_000),
+                },
                 side,
                 edge: !no_edge
                     && (edge.is_some()

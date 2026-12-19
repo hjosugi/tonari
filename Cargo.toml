@@ -1,6 +1,6 @@
 [package]
 name = "tonari"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -28,6 +28,7 @@ libc = "0.2"
 log = "0.4"
 openssl = "0.10"
 openssl-sys = "0.9"
+rustix = { version = "1", features = ["event"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }

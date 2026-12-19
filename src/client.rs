@@ -26,6 +26,9 @@ use crate::receiver::{Receiver, ReceiverEvent};
 
 #[derive(Clone)]
 pub struct ConnectOptions {
+    pub repair: bool,
+    pub adaptive: bool,
+    pub max_kbps: u32,
     pub mirror: bool,
     pub edge: bool,
     pub side: Option<crate::proto::Side>,
@@ -105,6 +108,8 @@ struct Client {
     on_peer: bool,
     edge_ready: bool,
     supports_input_only: bool,
+    host_max_kbps: u32,
+    supports_repair: bool,
     layout: Option<edge::Target>,
     edge_running: Option<(edge::Target, crate::proto::Side)>,
     quitting: bool,
@@ -294,6 +299,8 @@ impl Client {
                 on_peer: false,
                 edge_ready: false,
                 supports_input_only: false,
+                host_max_kbps: 0,
+                supports_repair: false,
                 layout: None,
                 edge_running: None,
                 hidden: false,
@@ -486,6 +493,8 @@ impl Client {
     fn on_link(this: &Shared, ev: LinkEvent) {
         match ev {
             LinkEvent::Ready {
+                max_kbps,
+                repair,
                 input_only,
                 mirror,
                 clipboard,
@@ -508,10 +517,17 @@ impl Client {
                     codec,
                     &udp,
                     video,
+                    repair,
                     "gtk4paintablesink name=sink sync=false",
                     move |ev| {
                         let Some(c) = weak.upgrade() else { return };
                         match ev {
+                            ReceiverEvent::Repair { first, count } => {
+                                let c = c.borrow();
+                                if !c.hidden && c.opts.repair {
+                                    c.send(&Msg::Repair { first, count });
+                                }
+                            }
                             ReceiverEvent::KeyframeNeeded => {
                                 let c = c.borrow();
                                 if !c.hidden {
@@ -527,7 +543,10 @@ impl Client {
                         }
                     },
                 );
-                let receiver = match receiver.and_then(|r| r.start().map(|()| r)) {
+                let receiver = match receiver.and_then(|r| {
+                    r.enable_repair(repair && c.opts.repair);
+                    r.start().map(|()| r)
+                }) {
                     Ok(r) => r,
                     Err(e) => {
                         c.set_status(Some(&format!("Cannot play the video: {e}")));
@@ -548,6 +567,9 @@ impl Client {
                     });
                 }
                 c.receiver = Some(receiver);
+                c.host_max_kbps = max_kbps;
+                c.supports_repair = repair;
+                c.sync_video();
                 c.stream = (width, height);
                 c.cursor = cursor;
                 c.pointer = (-1., -1.);
@@ -571,6 +593,7 @@ impl Client {
                     c.send(&Msg::Pause);
                 }
             }
+            LinkEvent::RoundTrip(_) => (),
             LinkEvent::Layout(side, width, height) => {
                 let mut c = this.borrow_mut();
                 if c.receiver.is_some() && !c.opts.mirror && c.opts.edge {
@@ -619,6 +642,18 @@ impl Client {
                     c.buttons.release_all();
                 }
                 Client::schedule_retry(this, &reason);
+            }
+        }
+    }
+
+    fn sync_video(&self) {
+        if let Some(receiver) = &self.receiver {
+            receiver.enable_repair(self.supports_repair && self.opts.repair);
+            if self.host_max_kbps > 0 {
+                self.send(&Msg::VideoSettings {
+                    max_kbps: self.opts.max_kbps,
+                    adaptive: self.opts.adaptive,
+                });
             }
         }
     }
