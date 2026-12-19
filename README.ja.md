@@ -253,6 +253,15 @@ tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元�
 | `[server] codec` | h264 | または h265 |
 | `[server] grace` | 20 | クライアントの戻りを待つ秒数 |
 | `[server] max_clients` | 4 | クライアントごとにモニター 1 枚 |
+| `[server] keep_awake` | true | 接続中は logind のスリープ抑止を保持する |
+
+### スリープ
+
+接続済みのクライアントに準備のできたモニターまたはミラーがある間、サーバーは
+logind のスリープ抑止を保持し、無操作でのサスペンドを防ぎます。画面ロックと
+蓋の動作には触れず、切断で抑止を外します。自動サスペンドを有効のままにするには
+`[server]` に `keep_awake = false` を書くか、`tonari serve --allow-sleep` で
+起動します。
 
 ## セキュリティ
 
@@ -265,7 +274,8 @@ tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元�
 
 ### 監査ログ
 
-サーバーは認証後の接続・切断、モニターの作成・削除を journald に送ります。
+サーバーは認証後の接続・切断、モニターの作成・削除、スリープ抑止の取得と解放を
+journald に送ります。
 `journalctl --user -u tonari.service -o json-pretty TONARI_EVENT=disconnect`
 で時刻、セッション ID、端末 ID、公開鍵の指紋、接続元、画面サイズ・Hz、
 入力イベントの合計を確認できます。数えるのは連続した移動をまとめた後に

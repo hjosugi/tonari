@@ -342,6 +342,15 @@ under `[client]` or `[server]`:
 | `[server] codec` | h264 | or h265 |
 | `[server] grace` | 20 | seconds a monitor waits for its client to return |
 | `[server] max_clients` | 4 | one monitor per client |
+| `[server] keep_awake` | true | hold a logind sleep inhibitor while a client is ready |
+
+### Sleep
+
+While a paired client has a ready monitor or mirror, the server holds a logind
+sleep inhibitor so the host does not suspend on idle. Screen lock and lid
+handling stay untouched, and the inhibitor is released on disconnect. Leave
+automatic suspend enabled with `keep_awake = false` under `[server]` or by
+starting `tonari serve --allow-sleep`.
 
 ## Security
 
@@ -358,8 +367,8 @@ Regulated deployments require separate assessment.
 
 ### Audit log
 
-The server emits authenticated connect, disconnect, monitor creation and removal
-events to journald. Run
+The server emits authenticated connect, disconnect, monitor creation and
+removal, and sleep inhibition events to journald. Run
 `journalctl --user -u tonari.service -o json-pretty TONARI_EVENT=disconnect`
 for timestamps, session and client IDs, key fingerprints, addresses, geometry,
 refresh rate and the total number of input events dispatched to Mutter after
