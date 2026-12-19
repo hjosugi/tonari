@@ -107,8 +107,8 @@ curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh
 Installs to `~/.local/bin/tonari`. `server` installs a systemd user service;
 `client` adds a desktop entry.
 
-Arch users can [build tonari-bin](packaging/aur/tonari-bin/) from the published
-x86_64 release. Use pacman to upgrade or remove a package installation.
+Arch users can [build tonari-bin](packaging/aur/tonari-bin/) from the release
+archives pinned in the PKGBUILD. Use pacman to upgrade or remove the package.
 
 From source (Rust 1.92+, OpenSSL 3+, GTK 4 and GStreamer development files):
 

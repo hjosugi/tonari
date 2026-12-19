@@ -78,8 +78,8 @@ curl -fsSL https://raw.githubusercontent.com/hjosugi/tonari/main/install.sh | sh
 
 `~/.local/bin/tonari` に入ります。`server` は systemd ユーザーサービスを、`client` はアプリ一覧に項目を足します。
 
-Arch Linux 向けの [tonari-bin のビルド手順](packaging/aur/tonari-bin/) は
-公開済みの x86_64 版を使います。パッケージで導入した場合は更新と削除に pacman を使います。
+Arch Linux では PKGBUILD で指定した公開版から [tonari-bin をビルド](packaging/aur/tonari-bin/)
+できます。パッケージで導入した場合は更新と削除に pacman を使います。
 
 ソースから入れる場合 (Rust 1.92+、OpenSSL 3 以降・GTK 4・GStreamer 開発ファイル必要):
 
