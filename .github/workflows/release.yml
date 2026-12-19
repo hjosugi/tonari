@@ -64,6 +64,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c tonari-{x86_64,aarch64}-linux.tar.gz.sha256
+          # The publish job has no checkout. gh --notes-from-tag requires
+          # a local tag and cannot be combined with --repo.
+          tag=$(gh api "repos/hjosugi/tonari/git/ref/tags/$GITHUB_REF_NAME" --jq '.object | select(.type == "tag") | .sha')
+          notes=(--generate-notes)
+          if [[ -n "$tag" ]]; then
+            gh api "repos/hjosugi/tonari/git/tags/$tag" --jq .message > release-notes.md
+            notes=(--notes-file release-notes.md)
+          fi
           gh release create "$GITHUB_REF_NAME" --repo hjosugi/tonari \
-            --verify-tag --title "$GITHUB_REF_NAME" --notes-from-tag \
+            --verify-tag --title "$GITHUB_REF_NAME" "${notes[@]}" \
             tonari-{x86_64,aarch64}-linux.tar.gz{,.sha256}
