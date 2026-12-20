@@ -39,13 +39,22 @@ jobs:
           scripts/test-install.sh target/release/tonari
           mkdir dist
           cp target/release/tonari install.sh update.sh uninstall.sh pair.sh README.md README.ja.md LICENSE dist/
+          guide=tonari-display-guide.html
+          python3 docs/display-guide/export.py > "dist/$guide"
+          # The same offline guide ships with both builds. Upload one standalone copy.
+          if [[ "$ARCH" == x86_64 ]]; then
+            cp "dist/$guide" .
+            sha256sum "$guide" > "$guide.sha256"
+          fi
           archive="tonari-$ARCH-linux.tar.gz"
           tar -C dist -czf "$archive" .
           sha256sum "$archive" > "$archive.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tonari-${{ matrix.arch }}
-          path: tonari-*-linux.tar.gz*
+          path: |
+            tonari-*-linux.tar.gz*
+            tonari-display-guide.html*
           if-no-files-found: error
 
   publish:
@@ -59,11 +68,11 @@ jobs:
         with:
           pattern: tonari-*
           merge-multiple: true
-      - name: Verify both archives and create one release
+      - name: Verify both archives and the offline guide and create one release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum -c tonari-{x86_64,aarch64}-linux.tar.gz.sha256
+          sha256sum -c tonari-{x86_64,aarch64}-linux.tar.gz.sha256 tonari-display-guide.html.sha256
           # The publish job has no checkout. gh --notes-from-tag requires
           # a local tag and cannot be combined with --repo.
           tag=$(gh api "repos/hjosugi/tonari/git/ref/tags/$GITHUB_REF_NAME" --jq '.object | select(.type == "tag") | .sha')
@@ -74,4 +83,4 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" --repo hjosugi/tonari \
             --verify-tag --title "$GITHUB_REF_NAME" "${notes[@]}" \
-            tonari-{x86_64,aarch64}-linux.tar.gz{,.sha256}
+            tonari-{x86_64,aarch64}-linux.tar.gz{,.sha256} tonari-display-guide.html{,.sha256}

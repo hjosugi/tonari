@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#e8f5f3">
+<title>画面連携ガイド | tonari</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="data.js"></script>
+<script defer src="guide.js"></script>
+</head>
+<body id="top">
+<svg class="symbols" width="0" height="0" aria-hidden="true">
+  <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="go" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+  <symbol id="listen" viewBox="0 0 24 24"><path d="M3 14v-2a9 9 0 1 1 18 0v2"/><rect x="3" y="12" width="5" height="9" rx="2"/><rect x="16" y="12" width="5" height="9" rx="2"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" d="M7 4 20 12 7 20Z"/></symbol>
+  <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14m8-14v14"/></symbol>
+</svg>
+<header>
+  <div class="wrap head">
+    <a class="brand" href="#top" aria-label="tonari 画面連携ガイド トップ">
+      <svg viewBox="0 0 44 36" width="44" height="36" aria-hidden="true">
+        <path fill="#047367" d="M1 7Q1 4 4 4H21V27H4Q1 27 1 24Z"/>
+        <path fill="#162f38" d="M24 4H39Q42 4 42 7V24Q42 27 39 27H24Z"/>
+        <path stroke="#162f38" stroke-width="3.5" stroke-linecap="round" d="M9 32H16M29 32h6"/>
+        <path fill="white" d="M9 11H14V17H9ZM30 11H35V17H30Z"/>
+      </svg>tonari</a>
+    <span class="guide-name">画面連携ガイド</span>
+    <nav aria-label="ガイド内の移動">
+      <a href="#catalog">製品比較</a><a href="#lab">遅延を試す</a><a href="#history">開発年表</a><a href="#sources">出典</a>
+    </nav>
+  </div>
+</header>
+<main>
+  <section class="lead" aria-labelledby="intro">
+    <div class="wrap hero">
+      <div class="choice">
+        <h1 id="intro">2台のPCを、どうつなぐ？</h1>
+        <div class="switch" role="group" aria-label="図の表示方法">
+          <button data-mode="0" aria-pressed="true">拡張表示</button>
+          <button data-mode="1" aria-pressed="false">ミラー表示</button>
+          <button data-mode="2" aria-pressed="false">入力共有</button>
+        </div>
+        <p id="description" aria-live="polite">隣のPCをもう一枚のディスプレイに。左で文章を書きながら、右に資料を広げられます。</p>
+      </div>
+      <figure class="art" data-mode="0" role="img" aria-label="2台にまたがって一つの風景が広がる拡張表示">
+        <svg viewBox="0 0 720 358" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <defs>
+            <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="5" cy="5" r="1.25" fill="#a1cfc9"/></pattern>
+            <clipPath id="mainScreen"><rect x="72" y="39" width="348" height="204" rx="3"/></clipPath>
+            <clipPath id="portable"><rect x="405" y="126" width="257" height="156" rx="3"/></clipPath>
+            <path id="fir" d="M0 0-5 16-2 15-8 27-4 26-11 42H11L4 26 8 27 2 15 5 16Z"/>
+            <g id="woods">
+              <use href="#fir" transform="translate(0 10)"/><use href="#fir" transform="translate(9 -3) scale(.86 1.3)"/>
+              <use href="#fir" transform="translate(18 14) scale(.7 1)"/><use href="#fir" transform="translate(26 3) scale(.87 1.1)"/>
+              <use href="#fir" transform="translate(40 13)"/><use href="#fir" transform="translate(55 7) scale(1 1.2)"/>
+            </g>
+            <g id="landscape">
+              <rect width="730" height="257" fill="#76d1dc"/>
+              <path fill="#afebdf" d="M0 89Q145 78 307 90T730 91V201H0Z"/>
+              <circle cx="398" cy="79" r="43" fill="#ffb334"/>
+              <path fill="#fff9e1" d="M12 56H80a12 12 0 0 0-11-8 20 20 0 0 0-36 0 18 18 0 0 0-21 8M65 62h57q-7-8-15-5-8-7-16 0-19 0-26 5M211 83h121q-5-9-25-7-13-18-31-4-12-2-20 5-37-1-45 6M423 86h92q-4-5-16-6-16-24-39-4-14-1-19 6-11-1-18 4M501 56h86q-10-8-27-6-13-15-31-1-18 0-28 7"/>
+              <g stroke="#153541" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none">
+                <path d="M254 46q6 0 9 6 2-7 10-8M279 35q5 0 7 4 2-6 8-6m-8 29q4 0 6 4 2-5 7-6M488 116q6-2 10 4 1-6 9-9m-30-5q4 0 7 3 2-4 5-5"/>
+              </g>
+              <path fill="#598ba4" d="m0 124 39-16 64 9 70-13 63 5 28-7 44 9 36-4 55 10 51-9 58 13 43-19 80-10 100 25v92H0Z"/>
+              <path fill="#216492" d="M17 154Q81 129 112 105L166 54l18 2 12-1 45 46Q271 129 335 155Z"/>
+              <path fill="#124974" d="m177 79 15 15 29 44 23 8-33-37 74 42H181l5-38-15-20-42 39 37-48Z"/>
+              <path fill="#fffef0" d="M110 107l56-53 18 2 12-1 55 55-45-30 8 14-22-17 3 14-14-12-12 19 1-16-27 22 12-20Z"/>
+              <path fill="#167e84" d="M0 107q72 11 130 46 75-42 132-22 53 19 99 19 24-20 50-19 37 4 74 14 83-44 160-36l85 2v75H0Z"/>
+              <path fill="#126266" d="M0 134q63-18 120 21 55-21 94-10l70 13q50-29 91-13l56 11q48-20 97-6 77-27 155-30l47 33v23H0Z"/>
+              <path fill="#1688a6" d="M0 165h730v92H0Z"/>
+              <path fill="#8ce1d2" d="M0 165h730v6l-152 3 13 4-207 3 51 3-127 5-154-8 81-4L0 172Z"/>
+              <path fill="#ffdf89" d="M355 166h85l-29 3 41 2-27 3-58-1 20-3Zm14 11 64 1-27 3 14 4-29 1 12-4-25-2Zm16 13h31l-14 2 17 3-21 2-13-2 17-3Z"/>
+              <path fill="none" stroke="#8bd8ce" stroke-linecap="round" stroke-width="2" d="M69 188h68m8 0h18m68 6h41m-86 15h36m7 0h58m44-8h49m30 11h63m-191 16h27m7 0h28m132-51h46m-92 14h52M166 200h7m132 18h24m8 0h15"/>
+              <g fill="#0b464d">
+                <path d="M0 100q64 30 80 57l52 17 19 7-151 7Zm730 9-169 26-70 20-22 9 261 5Z"/>
+                <use href="#woods" transform="translate(6 112) scale(.76 .96)"/><use href="#woods" transform="translate(50 137) scale(.6 .6)"/>
+                <use href="#woods" transform="translate(492 141) scale(.59 .42)"/><use href="#woods" transform="translate(544 107) scale(.9 .92)"/>
+              </g>
+              <path fill="#062f42" d="M0 152 50 195 114 214 155 235 212 257H0ZM730 158Q589 178 540 208L450 225 391 257H730Z"/>
+              <g fill="#062f42">
+                <use href="#woods" transform="translate(0 133) scale(1.2 1.7)"/><use href="#woods" transform="translate(73 181) scale(.75 1)"/>
+                <use href="#woods" transform="translate(489 178) scale(.86 1)"/><use href="#woods" transform="translate(545 132) scale(1.1 1.58)"/>
+                <use href="#woods" transform="translate(596 107) scale(1.4 1.93)"/>
+              </g>
+            </g>
+            <g id="pointer" stroke="#142f3a" stroke-width="3.6" stroke-linejoin="round" fill="white">
+              <path d="M0 0 5 32 12 24 19 37 26 34 19 21 30 20Z"/>
+            </g>
+          </defs>
+          <rect x="10" y="5" width="686" height="282" fill="url(#dots)"/>
+          <ellipse cx="358" cy="311" rx="354" ry="19" fill="#c3e3de"/>
+          <g stroke="#17363f" stroke-linecap="round" stroke-linejoin="round" stroke-width="4">
+            <path fill="#b2cbc8" d="M220 250h53l10 48-70 1Z"/>
+            <path fill="#17363f" stroke="none" d="M219 257h55l3 17h-61Z"/>
+            <rect x="177" y="296" rx="5" width="139" height="11" fill="#fafff9"/>
+            <rect x="60" y="27" rx="15" width="372" height="239" fill="#20444e"/>
+            <path d="M60 240h372v12q0 14-14 14H74q-14 0-14-14Z" fill="#f8fffa"/>
+            <path d="M241 254h10"/>
+          </g>
+          <g clip-path="url(#mainScreen)">
+            <use href="#landscape" x="72" y="39"/>
+            <use class="dupe" href="#pointer" x="287" y="151"/>
+          </g>
+          <rect x="72" y="39" width="348" height="204" rx="3" fill="none" stroke="#102f3f" stroke-width="3"/>
+          <g stroke="#15313c" stroke-width="4" stroke-linejoin="round">
+            <rect x="395" y="113" width="277" height="183" rx="12" fill="#214750"/>
+            <path d="M395 293H672L700 308Q700 318 682 318H386Q365 318 365 308Z" fill="#f8fffa"/>
+            <path d="M366 308H700M503 302H560" stroke-width="3.5" stroke-linecap="round"/>
+          </g>
+          <g clip-path="url(#portable)">
+            <use class="wide" href="#landscape" x="119" y="92"/>
+            <use class="dupe" href="#landscape" transform="translate(405 126) scale(.739 .765)"/>
+            <use class="dupe" href="#pointer" transform="translate(564 211) scale(.74)"/>
+            <g class="input">
+              <path fill="#ffbc55" d="M405 126h257v156H405Z"/>
+              <path fill="#ee7b4f" d="M405 194Q455 140 530 199T662 165V282H405Z"/>
+              <path fill="#ab4f53" d="M405 212Q500 247 574 213T662 199V282H405Z"/>
+              <rect x="459" y="149" width="149" height="104" rx="6" fill="#fffdf6" stroke="#17363f" stroke-width="3"/>
+              <path stroke="#17363f" stroke-width="3" d="M460 166H608M470 158h3m5 0h3"/>
+              <path stroke="#e99356" stroke-width="6" d="M478 183h64"/>
+              <path stroke="#78928f" stroke-width="4" d="M478 200h109m-109 11h109m-109 11h75"/>
+            </g>
+            <use class="wide" href="#pointer" x="503" y="205"/>
+          </g>
+          <rect x="405" y="126" width="257" height="156" rx="3" fill="none" stroke="#102f3f" stroke-width="3"/>
+          <g class="input">
+            <path d="M305 159C368 109 426 219 526 210" fill="none" stroke="white" stroke-width="6"/>
+            <path d="M305 159C368 109 426 219 526 210" fill="none" stroke="#17363f" stroke-width="3.5" stroke-dasharray="6 6"/>
+            <use href="#pointer" x="525" y="206"/>
+          </g>
+          <g stroke="#17363f" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M47 244q-26-25-38-25-5 36 41 41m2-16q-10-50 5-71 29 26-1 70M55 249q10-38 43-43-2 35-43 54" fill="#42a87f"/>
+            <path d="M53 276v-40m0 24 23-31m-23 28-21-20" fill="none"/>
+            <path fill="#ffae43" d="M23 255H88L80 306Q80 310 74 310H37Q31 310 31 306Z"/>
+            <path d="M17 253h77v13H17Z" fill="#ffd179"/>
+            <path d="M137 313H286L302 334H121Z" fill="#e4f0e9"/>
+            <path d="M121 334v6H302v-6M325 316q16-4 23 12t-16 13q-19 0-16-10t9-15Z" fill="#fff"/>
+            <path d="M141 320h143m-149 7h155m38-10 3 6" stroke-width="2.5" stroke-dasharray="7 5"/>
+            <path d="M478 65q25-25 54 0m-44 11q17-16 34 0m-23 10q6-7 13 0" stroke-width="5" stroke="#08776d" fill="none"/>
+          </g>
+        </svg>
+      </figure>
+      <div class="audio-block">
+        <audio preload="metadata" id="audio" src="guide-ja.mp3"></audio>
+        <div class="audio-label">
+          <span><svg class="icon" aria-hidden="true"><use href="#listen"/></svg>音声解説</span>
+          <button class="text-btn" id="show-script">目次と原稿</button>
+        </div>
+        <div class="transport">
+          <button class="play" aria-label="音声解説を再生" id="listen-btn"><svg class="icon" aria-hidden="true"><use href="#play"/></svg></button>
+          <div class="wave">
+            <svg id="levels" viewBox="0 0 328 46" aria-hidden="true" preserveAspectRatio="none"></svg>
+            <input type="range" id="seek" min="0" max="108.18" value="0" step="0.1" aria-label="音声の再生位置">
+          </div>
+          <span id="clock">0:00 / 1:48</span>
+        </div>
+        <p role="status" id="audio-error" hidden>音声を読み込めません。「目次と原稿」で内容を読めます。</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="catalog" class="wrap band" aria-labelledby="compare-title">
+    <div class="bar">
+      <h2 id="compare-title">製品を比較する <span id="count" role="status"></span></h2>
+      <label class="search">
+        <svg class="icon" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+        <input id="query" type="search" aria-label="製品名や特徴で検索" placeholder="製品名や特徴で検索">
+      </label>
+    </div>
+    <div class="filters">
+      <div class="types" role="group" aria-label="製品の用途">
+        <button data-kind="all" aria-pressed="true">すべて</button>
+        <button data-kind="0" aria-pressed="false">拡張表示</button>
+        <button data-kind="1" aria-pressed="false">ミラー表示</button>
+        <button data-kind="2" aria-pressed="false">入力共有</button>
+      </div>
+      <div class="selects">
+        <select id="host" aria-label="送信側のOS"><option value="">送信側のOS</option></select>
+        <select id="client" aria-label="受信側の端末"><option value="">受信側の端末</option></select>
+        <button id="reset" class="text-btn" hidden>解除</button>
+      </div>
+    </div>
+    <div class="products" id="list" aria-label="製品の一覧">
+      <div class="columns tablehead" aria-hidden="true">
+        <span>製品名</span><span>送信側</span><span>受信側</span><span>使いどころ</span>
+      </div>
+      <div id="rows"></div>
+    </div>
+    <div id="empty" hidden><p>条件に合う製品がありません。</p><button class="text-btn" id="clear">条件をすべて解除</button></div>
+    <button id="more" class="secondary" aria-expanded="false">残りの製品を表示</button>
+    <p class="note">代表的な構成を掲載しています。製品名を選ぶと、接続方法や必要な機器、公式資料を確認できます。</p>
+  </section>
+
+  <section class="experiment" id="lab" aria-labelledby="lab-title">
+    <div class="wrap band">
+      <h2 id="lab-title">遅延シミュレーター</h2>
+      <p>欠けた映像パケットを送り直すと、いつ届くでしょうか。E14 の測定値を使って、通信の往復にかかる時間を変えてみましょう。</p>
+      <div class="lab-grid">
+        <div>
+          <label for="latency">制御信号の往復時間（RTT）</label>
+          <output for="latency" id="ms"></output>
+          <input type="range" id="latency" min="0" max="400" step="1" value="75">
+          <div class="scale"><span>0 ms</span><button type="button" class="text-btn" id="zoom">全範囲を表示</button><span id="limit">40 ms</span></div>
+          <div role="group" class="presets" aria-label="E14 の測定値を試す">
+            <button data-rtt="75">中央値 7.5 ms</button><button data-rtt="19154">最大 1,915.4 ms</button>
+          </div>
+          <label class="rate">表示の基準
+            <select id="fps"><option>30 fps</option><option selected>60 fps</option><option>90 fps</option><option>120 fps</option></select>
+          </label>
+        </div>
+        <div class="explain">
+          <div class="bar"><strong>再送を待てる時間</strong><span>tonari v0.6.0</span></div>
+          <div class="track"><div id="deadline"></div></div>
+          <div class="bar"><span>0 ms</span><span>上限 16 ms</span></div>
+          <p aria-live="polite" id="result"></p>
+          <p class="note">概算では再送に1往復かかると仮定します。実際の待ち時間には欠落を検出した後の並べ替え待ちも含まれ、制御信号と映像で経路や混雑状況が異なる場合もあります。</p>
+        </div>
+      </div>
+      <details class="extra"><summary>60秒間のミラー試験で分かったこと</summary>
+        <p>旧サーバーの E14 から、720p で 3,221 フレームを受信しました。平均は 53.68 fps、平均通信量は 8.91 Mbit/s です。静止中は送信頻度が下がるため、60 fps との差から欠落率は求められません。</p>
+        <p>毎秒表示された制御 RTT の中央値は 7.5 ms、最大は 1,915.4 ms。再送要求は 0 回でした。別の接続やビルドも重なったため、遅延の原因や現在の版の性能はこの結果だけでは判断できません。</p>
+        <p>次は両端の版と映像をそろえ、再送と前方誤り訂正（FEC）の有無を切り替えます。無負荷時と配信中の RTT、未復旧数、映像が止まった時間を分けて比較します。</p>
+      </details>
+      <details class="extra"><summary>再送・FEC・ビットレート調整の違い</summary>
+        <p><b>再送</b>　不足分を送り直す方法です。v0.6.0 の受信側は最大 16 ms 待ち、送信側は直近 128 パケットのうち 150 ms 以内のものを再送できます。</p>
+        <p><b>FEC</b>　同一フレーム内の 2〜16 パケットごとに復元用パケットを1個追加します。映像が1個だけ欠け、復元用データが間に合えば往復せずに直せます。16個の組ではパケット数が 6.25% 増えます。初期設定はオフです。</p>
+        <p><b>自動調整</b>　最小 RTT との差が 30 ms を超えるか、損失の通知が3回以上ある状態が2回続くと、下限の範囲内でビットレートを 25% 下げます。損失がなく安定した状態が5回続くと、上限の 10% ずつ戻します。</p>
+      </details>
+    </div>
+  </section>
+
+  <section class="wrap band" id="history" aria-labelledby="history-title">
+    <h2 id="history-title">tonari の開発年表</h2>
+    <p>仮想モニターから映像の復元まで、各バージョンを選ぶと変更内容が開きます。日付は日本時間です。</p>
+    <div id="timeline"></div>
+  </section>
+  <section id="sources" class="wrap band">
+    <h2>出典と読み方</h2>
+    <p>2026年12月19日時点の資料に基づく比較です。製品ごとの公式資料は比較表の各行にあります。入力共有は、1組のキーボードとマウスを複数の端末で使う機能を指します。遠隔操作の可否は各製品の説明に記載しました。</p>
+    <p>試験値は提供された E14 の測定記録によるものです。往復時間と映像の表示遅延は測る区間が違うため、他社の公称値との順位付けはしていません。</p>
+    <div class="links">
+      <a href="https://github.com/hjosugi/tonari/blob/v0.6.0/README.ja.md">tonari の仕様</a>
+      <a href="https://github.com/hjosugi/tonari/blob/v0.6.0/src/repair.rs">再送の制限</a>
+      <a href="https://github.com/hjosugi/tonari/blob/v0.6.0/src/fec.rs">FEC の処理</a>
+      <a href="https://github.com/hjosugi/tonari/blob/v0.6.0/src/media.rs">自動調整の条件</a>
+      <a href="guide-ja.mp3" download="tonari-guide-ja.mp3">音声解説を保存（MP3）</a>
+    </div>
+    <p class="note">音声は Open JTalk と HTS Voice “Mei” で合成し、間と音量を調整しました。音声モデルは MMDAgent Project Team、© 2009–2013 Nagoya Institute of Technology, Department of Computer Science（<a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>）。</p>
+  </section>
+</main>
+<footer class="wrap"><span>tonari　画面連携ガイド</span><a href="#top">先頭へ戻る ↑</a></footer>
+<dialog id="script" aria-labelledby="script-title">
+  <div class="bar"><h2 id="script-title">音声解説の目次と原稿</h2><form method="dialog"><button class="secondary">閉じる</button></form></div>
+  <p class="note">章を選ぶと、その位置から再生します。日本語の合成音声を使用しています。</p>
+  <div id="chapters"></div>
+</dialog>
+</body>
+</html>

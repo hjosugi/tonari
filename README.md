@@ -7,6 +7,12 @@ next to it. The GNOME machine sees an extra monitor, as if a wireless display
 had been plugged in, and the lending PC's keyboard and mouse drive it. You can
 also mirror the primary screen of the existing session.
 
+The [Japanese display guide](https://github.com/hjosugi/tonari/tree/main/docs/display-guide)
+compares 18 products, explains video recovery with an interactive latency
+calculator and includes narrated chapters. Open `tonari-display-guide.html`
+from the [release assets](https://github.com/hjosugi/tonari/releases) in a
+browser. The guide and audio work offline.
+
 ```
  GNOME machine (server)                          the PC next to it (client)
  ┌──────────────────────────────┐               ┌──────────────────────────────┐
