@@ -1,7 +1,7 @@
 //! A fullscreen window that appends every key, click and scroll it receives
 //! to a file. scripts/e2e.sh runs it inside a nested mutter.
 //!
-//!     cargo run --example input-logger -- /tmp/input.log [--clock]
+//!     cargo run --example input-logger -- /tmp/input.log [--clock] [--output=Meta-1]
 //!
 //! With --clock it also redraws every frame and paints the current
 //! CLOCK_MONOTONIC time in milliseconds as a 32-bit barcode along the top
@@ -17,6 +17,7 @@ fn main() -> glib::ExitCode {
         .nth(1)
         .expect("usage: input-logger FILE [--clock]");
     let clock = std::env::args().any(|a| a == "--clock");
+    let output = std::env::args().find_map(|a| a.strip_prefix("--output=").map(str::to_owned));
     let app = gtk4::Application::builder()
         .application_id("io.github.hjosugi.tonari.InputLogger")
         .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
@@ -58,8 +59,12 @@ fn main() -> glib::ExitCode {
         }
         let ctrl = gtk4::EventControllerLegacy::new();
         let l = log.clone();
+        let motion = output.is_some();
         ctrl.connect_event(move |_, ev| {
             let line = match ev.event_type() {
+                gdk::EventType::MotionNotify if motion => {
+                    ev.position().map(|(x, y)| format!("motion {x:.0},{y:.0}"))
+                }
                 gdk::EventType::KeyPress => ev
                     .downcast_ref::<gdk::KeyEvent>()
                     .map(|k| format!("key {}", k.keyval().name().unwrap_or_default())),
@@ -78,7 +83,17 @@ fn main() -> glib::ExitCode {
             glib::Propagation::Proceed
         });
         window.add_controller(ctrl);
-        window.fullscreen();
+        if let Some(name) = &output {
+            let monitor = WidgetExt::display(&window)
+                .monitors()
+                .iter::<gdk::Monitor>()
+                .flatten()
+                .find(|m| m.connector().as_deref() == Some(name.as_str()))
+                .expect("test output not found");
+            window.fullscreen_on_monitor(&monitor);
+        } else {
+            window.fullscreen();
+        }
         window.present();
         let _ = writeln!(log.borrow_mut(), "ready");
     });

@@ -4,6 +4,7 @@
 #
 #   scripts/e2e.sh [path/to/tonari]
 #
+#   TONARI_E2E_SIZE=1920x1080 TONARI_E2E_REFRESH=90 TONARI_E2E_BITRATE=10000 scripts/e2e.sh
 #   TONARI_E2E_MIRROR=1 scripts/e2e.sh   # share an existing 1080p output at 720p
 #   TONARI_E2E_SLEEP=1 scripts/e2e.sh    # require a working logind sleep inhibitor
 #   TONARI_E2E_SLEEP=0 scripts/e2e.sh    # verify the server opt-out
@@ -37,7 +38,13 @@ client_args=()
 if [[ ${TONARI_E2E_MIRROR:-0} == 1 ]]; then
     outputs=(--virtual-monitor 1920x1080)
     server_args=(--allow-mirror)
-    client_args=(--mirror)
+    # The mirror coordinate assertions use a fixed viewport.
+    client_args=(--mirror --size 1280x720)
+else
+    client_args=(--size "${TONARI_E2E_SIZE:-1280x720}" --refresh "${TONARI_E2E_REFRESH:-60}")
+fi
+if [[ -n ${TONARI_E2E_BITRATE:-} ]]; then
+    server_args+=(--bitrate "$TONARI_E2E_BITRATE")
 fi
 if [[ ${TONARI_E2E_FEC:-0} == 1 ]]; then
     server_args+=(--fec)
@@ -86,10 +93,10 @@ else
     [ ! -s "$WORK/state/tonari/audit.jsonl" ] || { echo "FAIL: unexpected session"; exit 1; }
 fi
 echo "== 1. video"
-"$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --size 1280x720 --seconds 3 --keep
+"$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --seconds 3 --keep
 
 echo "== GTK client on the nested display"
-GDK_BACKEND=wayland "$TONARI" -v connect 127.0.0.1 "${client_args[@]}" --port "$PORT" --size 1280x720 --windowed --no-grab >"$WORK/gtk.log" 2>&1 &
+GDK_BACKEND=wayland "$TONARI" -v connect 127.0.0.1 "${client_args[@]}" --port "$PORT" --windowed --no-grab >"$WORK/gtk.log" 2>&1 &
 GTK_PID=$!
 for _ in $(seq 100); do grep -q 'display caps:' "$WORK/gtk.log" && break; sleep 0.1; done
 kill "$GTK_PID" 2>/dev/null || true
@@ -103,7 +110,7 @@ for _ in $(seq 50); do grep -q ready "$WORK/input.log" 2>/dev/null && break; sle
 sleep "${TONARI_E2E_SETTLE:-1}"
 
 echo "== 3. reconnect, send input, save a frame"
-"$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --size 1280x720 --seconds 3 --keep --input-test --snapshot "$WORK/frame.png"
+"$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --seconds 3 --keep --input-test --snapshot "$WORK/frame.png"
 sleep 0.5
 kill "$LOGGER_PID" 2>/dev/null || true
 
@@ -114,7 +121,7 @@ sleep 1
 if [[ -n ${TONARI_E2E_DROP_EVERY:-} ]]; then
     client_args+=(--drop-every "$TONARI_E2E_DROP_EVERY")
 fi
-"$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --size 1280x720 --seconds "${TONARI_E2E_SECONDS:-5}" --latency | tee "$WORK/latency.txt"
+"$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --seconds "${TONARI_E2E_SECONDS:-5}" --latency | tee "$WORK/latency.txt"
 sleep 0.5
 
 echo "== input seen by the window"
@@ -176,7 +183,7 @@ if ((${#outputs[@]})); then
         [[ $(grep -c 'display caps:' "$WORK/switch.log") -ge $count ]] || { echo "FAIL: switch $count"; exit 1; }
         case $count in
           1) GDK_BACKEND=wayland "$TONARI" "${connect[@]}" --mirror ;;
-          2) GDK_BACKEND=wayland "$TONARI" "${connect[@]}" ;;
+          2) GDK_BACKEND=wayland "$TONARI" "${connect[@]}" --extend ;;
         esac
     done
     kill "$GTK_PID"

@@ -54,6 +54,11 @@ pub enum Msg {
         hz: f64,
         #[serde(default)]
         id: String,
+        /// The viewer draws its own pointer. Older senders still embed theirs.
+        #[serde(default)]
+        hide_cursor: bool,
+        #[serde(default)]
+        position: Option<Side>,
         #[serde(default)]
         edge: bool,
         #[serde(default)]
@@ -117,6 +122,8 @@ pub enum Msg {
     #[serde(rename = "ready")]
     Ready {
         codec: String,
+        #[serde(default)]
+        position: Option<Side>,
         w: u32,
         h: u32,
         #[serde(default)]
@@ -307,6 +314,14 @@ pub fn parse_punch(data: &[u8]) -> Option<(&str, &[u8])> {
     Some((std::str::from_utf8(nonce).ok()?, proof))
 }
 
+pub fn parse_refresh(text: &str) -> Result<f64, String> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|hz| (1.0..=360.0).contains(hz))
+        .ok_or_else(|| "refresh rate must be 1 to 360 Hz".into())
+}
+
 pub fn parse_size(text: &str) -> Result<(u32, u32), String> {
     let (w, h) = text
         .to_ascii_lowercase()
@@ -351,6 +366,8 @@ mod tests {
                 h: 1080,
                 hz: 60.0,
                 id: "abc".into(),
+                hide_cursor: true,
+                position: Some(Side::Right),
                 edge: true,
                 repair: true,
                 fec: true,
@@ -379,6 +396,7 @@ mod tests {
             Msg::Bye,
             Msg::Ready {
                 codec: "h264".into(),
+                position: None,
                 clipboard: true,
                 cursor: true,
                 input_only: true,
@@ -446,6 +464,8 @@ mod tests {
                 h: 600,
                 hz: 60.0,
                 id: String::new(),
+                hide_cursor: false,
+                position: None,
                 edge: false,
                 repair: false,
                 fec: false,
@@ -497,6 +517,10 @@ mod tests {
 
     #[test]
     fn sizes_and_hello() {
+        assert_eq!(parse_refresh("59.94").unwrap(), 59.94);
+        for hz in ["", "NaN", "inf", "-5", "0", "360.01"] {
+            assert!(parse_refresh(hz).is_err());
+        }
         assert_eq!(parse_size("1920x1080").unwrap(), (1920, 1080));
         assert_eq!(parse_size("2560X1440").unwrap(), (2560, 1440));
         assert!(parse_size("10x10").is_err());

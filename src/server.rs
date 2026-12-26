@@ -37,6 +37,7 @@ pub struct ServeOptions {
     pub keep_awake: bool,
     pub mirror: bool,
     pub allow_mirror: bool,
+    pub allow_position: bool,
     pub clipboard: bool,
     pub audit: Audit,
     pub tls: openssl::ssl::SslContext,
@@ -46,7 +47,7 @@ pub struct ServeOptions {
     pub codec: Codec,
     pub bitrate_kbps: u32,
     pub adaptive_bitrate: bool,
-    pub target_usage: u32,
+    pub encoder: media::EncoderSettings,
     pub grace_secs: u32,
     pub max_clients: usize,
 }
@@ -120,6 +121,8 @@ enum Activity {
 
 struct Display {
     mirror: bool,
+    position: Option<proto::Side>,
+    embed_cursor: bool,
     keys: PressedSet,
     buttons: PressedSet,
     session: Session,
@@ -681,7 +684,14 @@ impl Server {
 
     // Displays
 
-    fn ensure_display(&mut self, id: u64, video: Sealer, primary: Option<Primary>) {
+    fn ensure_display(
+        &mut self,
+        id: u64,
+        video: Sealer,
+        primary: Option<Primary>,
+        embed_cursor: bool,
+        position: Option<proto::Side>,
+    ) {
         let Some(conn) = self.conns.get(&id) else {
             return;
         };
@@ -716,6 +726,8 @@ impl Server {
         if let Some(d) = self.displays.get_mut(&cid) {
             if primary.is_none()
                 && !d.mirror
+                && d.embed_cursor == embed_cursor
+                && d.position == position
                 && d.vm.as_ref().and_then(Monitor::physical).is_some() == edge
                 && (d.width, d.height) == (w, h)
                 && (d.refresh - hz).abs() < 0.5
@@ -760,11 +772,12 @@ impl Server {
         } else {
             Capture::Virtual
         };
+        let placement =
+            position.zip(position.and_then(|_| crate::mutter::single_output(&self.bus)));
         let vm = Monitor::start(
             &self.bus,
-            w,
-            h,
-            hz,
+            (w, h, hz),
+            embed_cursor,
             capture,
             move |node| {
                 let w = w1.clone();
@@ -792,6 +805,15 @@ impl Server {
         );
         match vm {
             Ok(vm) => {
+                let position = placement.and_then(|(side, original)| {
+                    match crate::mutter::place_new_output(&self.bus, &original, side) {
+                        Ok(()) => Some(side),
+                        Err(e) => {
+                            log::warn!("keeping GNOME's monitor layout: {e}");
+                            None
+                        }
+                    }
+                });
                 let event = if primary.is_some() {
                     Event::MirrorStart
                 } else {
@@ -802,6 +824,8 @@ impl Server {
                     cid,
                     Display {
                         mirror: primary.is_some(),
+                        position,
+                        embed_cursor,
                         keys: PressedSet::default(),
                         buttons: PressedSet::default(),
                         session,
@@ -855,7 +879,7 @@ impl Server {
             codec: self.opts.codec,
             bitrate_kbps: self.opts.bitrate_kbps,
             fps: d.refresh,
-            target_usage: self.opts.target_usage,
+            encoder: self.opts.encoder,
             keepalive_ms: 100,
             mirror_size: d.mirror.then_some((d.width, d.height)),
         };
@@ -987,6 +1011,7 @@ impl Server {
         }
         conn.sent_ready = true;
         conn.send(&Msg::Ready {
+            position: d.position,
             max_kbps: if self.opts.adaptive_bitrate
                 && d.enc.as_ref().is_some_and(|e| {
                     e.find_property("bitrate")
@@ -998,7 +1023,7 @@ impl Server {
             },
             repair: conn.repair,
             fec: conn.fec,
-            cursor: true,
+            cursor: d.embed_cursor,
             input_only: d.mirror || d.vm.as_ref().and_then(Monitor::physical).is_some(),
             clipboard: self.opts.clipboard,
             codec: self.opts.codec.name.to_string(),
@@ -1076,6 +1101,8 @@ impl Server {
                 h,
                 hz,
                 id: client_id,
+                hide_cursor,
+                position,
                 repair,
                 fec,
                 mirror,
@@ -1148,7 +1175,9 @@ impl Server {
                         conn.session = Some(session);
                         conn.client_id = Some(cid);
                         conn.mode = Some(mode);
-                        self.ensure_display(id, video, primary);
+                        let position =
+                            position.filter(|_| self.opts.allow_position && primary.is_none());
+                        self.ensure_display(id, video, primary, !hide_cursor, position);
                     }
                     Err(e) => self.fail_conn(id, &e.to_string()),
                 }
@@ -1329,7 +1358,12 @@ impl Server {
 }
 
 pub fn run(opts: ServeOptions) -> anyhow::Result<()> {
-    gst::init()?;
+    log::info!(
+        "{} target-usage={} rate-control={}",
+        opts.codec.encoder,
+        opts.encoder.target_usage,
+        if opts.encoder.vbr { "vbr" } else { "cbr" }
+    );
     let main_loop = glib::MainLoop::new(None, false);
     let server = Server::new(opts)?;
     for sig in [libc_sigint(), libc_sigterm()] {

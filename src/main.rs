@@ -55,6 +55,9 @@ enum Command {
         /// Allow paired clients to choose --mirror instead of an extra monitor
         #[arg(long)]
         allow_mirror: bool,
+        /// Let a paired viewer position its new monitor beside a single active display
+        #[arg(long)]
+        allow_position: bool,
         /// Allow paired clients to exchange text and PNG images
         #[arg(long)]
         clipboard: bool,
@@ -82,9 +85,12 @@ enum Command {
         /// h264 or h265
         #[arg(long)]
         codec: Option<String>,
-        /// Encoder speed/quality balance, 1 (quality) to 7 (speed)
-        #[arg(long)]
+        /// VA encoder preset 1..7 (default: 2 on AMD Radeon H.264, 6 otherwise)
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=7))]
         target_usage: Option<u32>,
+        /// Bitrate mode (auto prefers VBR on supported Radeon H.264 encoders)
+        #[arg(long, value_enum)]
+        rate_control: Option<media::RateMode>,
         /// Seconds to keep a monitor after its client drops without saying goodbye
         #[arg(long)]
         grace: Option<u32>,
@@ -104,12 +110,18 @@ enum Command {
         /// Index of the local monitor to use
         #[arg(long)]
         monitor: Option<u32>,
+        /// Place the added screen relative to the host's primary (needs --allow-position)
+        #[arg(long, value_enum, conflicts_with = "mirror")]
+        position: Option<proto::Side>,
         /// Size of the remote monitor, WIDTHxHEIGHT (default: the local monitor's)
         #[arg(long, value_parser = proto::parse_size)]
         size: Option<(u32, u32)>,
-        /// Refresh rate of the remote monitor (default: the local monitor's)
-        #[arg(long)]
+        /// Extended display refresh rate in Hz (1..360, defaults to the local monitor)
+        #[arg(long, value_parser = proto::parse_refresh)]
         refresh: Option<f64>,
+        /// Viewer bitrate limit in kbit/s (500..500000, 0 uses the server limit)
+        #[arg(long, value_parser = parse_max_bitrate)]
+        max_bitrate: Option<u32>,
         /// Start in a window instead of fullscreen
         #[arg(long)]
         windowed: bool,
@@ -128,9 +140,12 @@ enum Command {
         /// Wait for a manual reconnect after a network failure
         #[arg(long)]
         no_reconnect: bool,
-        /// Keep the local pointer visible over the video
+        /// Keep the local pointer visible over the video (same as --cursor both)
         #[arg(long)]
         local_cursor: bool,
+        /// Show the host cursor, the immediate local pointer or both
+        #[arg(long, value_enum, conflicts_with = "local_cursor")]
+        cursor: Option<client::CursorMode>,
         /// Switch input at the chosen screen edge, or use the host display layout
         #[arg(long, default_missing_value="auto", num_args=0..=1, conflicts_with="no_edge")]
         edge: Option<String>,
@@ -154,7 +169,7 @@ enum Command {
         port: Option<u16>,
         #[arg(long, value_parser = proto::parse_size, default_value = "1280x720")]
         size: (u32, u32),
-        #[arg(long, default_value_t = 60.0)]
+        #[arg(long, value_parser = proto::parse_refresh, default_value_t = 60.0)]
         refresh: f64,
         #[arg(long, default_value_t = 5)]
         seconds: u64,
@@ -219,6 +234,14 @@ fn main() {
     }
 }
 
+fn parse_max_bitrate(text: &str) -> Result<u32, String> {
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n == 0 || (500..=500_000).contains(&n))
+        .ok_or_else(|| "bitrate must be 0 or 500 to 500000 kbit/s".into())
+}
+
 fn host_from(arg: Option<String>, cfg: &Config) -> anyhow::Result<String> {
     arg.or_else(|| cfg.get("client", "host").map(str::to_string))
         .ok_or_else(|| {
@@ -266,6 +289,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
         Command::Serve {
             mirror,
             allow_mirror,
+            allow_position,
             clipboard,
             allow_sleep,
             listen,
@@ -276,6 +300,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             fec,
             codec,
             target_usage,
+            rate_control,
             grace,
             max_clients,
         } => {
@@ -295,11 +320,32 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                 );
             }
             networks.extend(allow);
+            let rate_mode = match rate_control {
+                Some(mode) => mode,
+                None => <media::RateMode as clap::ValueEnum>::from_str(
+                    cfg.get("server", "rate_control").unwrap_or("auto"),
+                    false,
+                )
+                .map_err(|_| anyhow::anyhow!("[server] rate_control must be auto, cbr or vbr"))?,
+            };
+            let adaptive_bitrate = !fixed_bitrate
+                && cfg
+                    .get_parsed("server", "adaptive_bitrate")?
+                    .unwrap_or(true);
+            gstreamer::init()?;
+            let encoder = media::EncoderSettings::detect(
+                codec,
+                target_usage.or(cfg.get_parsed("server", "target_usage")?),
+                rate_mode,
+                adaptive_bitrate,
+            )?;
             let opts = server::ServeOptions {
                 fec: fec || cfg.get_parsed("server", "fec")?.unwrap_or(false),
                 keep_awake: !allow_sleep && cfg.get_parsed("server", "keep_awake")?.unwrap_or(true),
                 allow_mirror: allow_mirror
                     || cfg.get_parsed("server", "allow_mirror")?.unwrap_or(false),
+                allow_position: allow_position
+                    || cfg.get_parsed("server", "allow_position")?.unwrap_or(false),
                 mirror: mirror || cfg.get_parsed("server", "mirror")?.unwrap_or(false),
                 clipboard: clipboard || cfg.get_parsed("server", "clipboard")?.unwrap_or(false),
                 audit: audit::Audit::new(cfg.get("server", "audit"))?,
@@ -312,18 +358,12 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                     .unwrap_or(proto::DEFAULT_PORT),
                 allow: networks,
                 codec,
-                adaptive_bitrate: !fixed_bitrate
-                    && cfg
-                        .get_parsed("server", "adaptive_bitrate")?
-                        .unwrap_or(true),
+                adaptive_bitrate,
                 bitrate_kbps: bitrate
                     .or(cfg.get_parsed("server", "bitrate")?)
                     .unwrap_or(20_000)
                     .clamp(500, 500_000),
-                target_usage: target_usage
-                    .or(cfg.get_parsed("server", "target_usage")?)
-                    .unwrap_or(6)
-                    .clamp(1, 7),
+                encoder,
                 grace_secs: grace.or(cfg.get_parsed("server", "grace")?).unwrap_or(20),
                 max_clients: max_clients
                     .or(cfg.get_parsed("server", "max_clients")?)
@@ -337,8 +377,10 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             mirror,
             port,
             monitor,
+            position,
             size,
             refresh,
+            max_bitrate,
             windowed,
             no_grab,
             view_only,
@@ -346,6 +388,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             no_clipboard,
             no_reconnect,
             local_cursor,
+            cursor,
             edge,
             no_edge,
             extend,
@@ -357,6 +400,27 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                 .or(cfg.get_parsed("client", "port")?)
                 .unwrap_or(proto::DEFAULT_PORT);
             let cfg = cfg.with_view(&host, port)?;
+            let cursor = cursor.or(local_cursor.then_some(client::CursorMode::Both));
+            let cursor_mode = if let Some(mode) = cursor {
+                mode
+            } else if let Some(mode) = cfg.get("client", "cursor") {
+                <client::CursorMode as clap::ValueEnum>::from_str(mode, false)
+                    .map_err(|_| anyhow::anyhow!("[client] cursor must be remote, local or both"))?
+            } else if cfg.get_parsed("client", "local_cursor")?.unwrap_or(false) {
+                client::CursorMode::Both
+            } else {
+                client::CursorMode::Remote
+            };
+            let refresh_rate = match refresh {
+                Some(hz) => Some(hz),
+                None => cfg
+                    .get("client", "refresh")
+                    .filter(|v| *v != "auto")
+                    .map(proto::parse_refresh)
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!(e))?,
+            };
+            let requested_size = size;
             let size = match size {
                 Some(s) => Some(s),
                 None => cfg
@@ -366,25 +430,45 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                     .transpose()
                     .map_err(|e| anyhow::anyhow!(e))?,
             };
-            let position = edge
+            let edge_position = edge
                 .as_deref()
                 .or_else(|| cfg.get("client", "edge_position"))
                 .unwrap_or("auto");
-            let side = if position == "auto" {
+            let side = if edge_position == "auto" {
                 None
             } else {
                 Some(
-                    <proto::Side as clap::ValueEnum>::from_str(position, false).map_err(|_| {
-                        anyhow::anyhow!("edge position must be auto, left, right, top or bottom")
-                    })?,
+                    <proto::Side as clap::ValueEnum>::from_str(edge_position, false).map_err(
+                        |_| {
+                            anyhow::anyhow!(
+                                "edge position must be auto, left, right, top or bottom"
+                            )
+                        },
+                    )?,
                 )
             };
             let opts = client::ConnectOptions {
+                position: match position {
+                    Some(side) => Some(side),
+                    None => cfg
+                        .get("client", "position")
+                        .filter(|v| *v != "auto")
+                        .map(|v| <proto::Side as clap::ValueEnum>::from_str(v, false))
+                        .transpose()
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "[client] position must be auto, left, right, top or bottom"
+                            )
+                        })?,
+                },
                 repair: cfg.get_parsed("client", "repair")?.unwrap_or(true),
                 adaptive: cfg
                     .get_parsed("client", "adaptive_bitrate")?
                     .unwrap_or(true),
-                max_kbps: match cfg.get_parsed("client", "max_bitrate")?.unwrap_or(0u32) {
+                max_kbps: match max_bitrate
+                    .or(cfg.get_parsed("client", "max_bitrate")?)
+                    .unwrap_or(0u32)
+                {
                     0 => 0,
                     n => n.clamp(500, 500_000),
                 },
@@ -394,12 +478,13 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                 edge: !no_edge
                     && (edge.is_some()
                         || cfg.get_parsed("client", "edge_switch")?.unwrap_or(false)),
-                mirror: !extend && (mirror || cfg.get_parsed("client", "mirror")?.unwrap_or(false)),
+                mirror: !extend
+                    && position.is_none()
+                    && (mirror || cfg.get_parsed("client", "mirror")?.unwrap_or(false)),
                 clipboard: !no_clipboard
                     && (clipboard || cfg.get_parsed("client", "clipboard")?.unwrap_or(false)),
                 reconnect: !no_reconnect && cfg.get_parsed("client", "reconnect")?.unwrap_or(true),
-                local_cursor: local_cursor
-                    || cfg.get_parsed("client", "local_cursor")?.unwrap_or(false),
+                cursor: cursor_mode,
                 tls: crypto::client_context(&cfg, &host)?,
                 host,
                 port,
@@ -407,13 +492,32 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                     .or(cfg.get_parsed("client", "monitor")?)
                     .unwrap_or(0),
                 size,
-                refresh: refresh.or(cfg.get_parsed("client", "refresh")?),
+                refresh: refresh_rate,
                 windowed: windowed || cfg.get_parsed("client", "windowed")?.unwrap_or(false),
                 grab_shortcuts: !no_grab
                     && cfg.get_parsed("client", "grab_shortcuts")?.unwrap_or(true),
                 stats: stats || cfg.get_parsed("client", "stats")?.unwrap_or(false),
             };
-            client::run(opts, ip, config::client_id()?)
+            let update = client::ViewUpdate {
+                monitor,
+                position,
+                size: requested_size,
+                refresh,
+                max_kbps: max_bitrate,
+                cursor,
+                edge: (edge.is_some() || no_edge).then_some(!no_edge),
+                side: edge.is_some().then_some(side).flatten(),
+                stats,
+                windowed,
+                no_grab,
+            };
+            client::run(
+                opts,
+                ip,
+                config::client_id()?,
+                update,
+                mirror || extend || position.is_some(),
+            )
         }
         Command::Probe {
             host,

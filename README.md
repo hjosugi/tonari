@@ -292,6 +292,32 @@ in fullscreen. Escape cancels changes.
   preferences, which override `[client]` defaults. Use `--extend` to override
   a saved mirror preference.
 
+### Pointer lag on an extended display
+
+Start with a smaller display and a locally drawn pointer. Click the video
+and make sure view-only mode is off.
+
+```sh
+tonari connect e14 --extend --size 1280x720 --refresh 60 --cursor local --no-edge --stats
+```
+
+- Choose `--cursor local` for immediate feedback from the viewer's mouse.
+  Use `both` if you also use the host mouse, or `remote` to see only the
+  host pointer and its shape. Older hosts may still embed a second cursor.
+- The gear lets you choose a local monitor, placement, resolution, refresh
+  in Hz (blank for automatic), cursor and bitrate cap. Repeating `connect`
+  for the same endpoint applies explicit display options to the open window.
+  For example, run `tonari connect e14 --size 1920x1080 --refresh 59.94 --max-bitrate 8000`.
+  Changing the display mode or cursor embedding reconnects.
+- `--position right` places the new screen to the right of the host primary.
+  The host must opt in with `[server] allow_position = true` or
+  `serve --allow-position`. Paired viewers may temporarily place the new
+  display only when a single output was active before connecting. The
+  session keeps GNOME's layout if placement is unavailable.
+- With that layout, move the host mouse past its right edge. To move the
+  viewer mouse back to the host, enable the screen edge permissions above
+  and replace `--no-edge` with `--edge auto` or `--edge left`.
+
 ### Video and network settings
 
 With both ends on 0.4.1 or later, open the gear → **映像と通信** and save
@@ -355,17 +381,22 @@ under `[client]` or `[server]`:
 | `[client] monitor` | 0 | local monitor to use |
 | `[client] size`, `refresh` | the local monitor's | remote monitor mode, e.g. `2560x1440` |
 | `[client] windowed`, `grab_shortcuts`, `stats` | false, true, false | |
-| `[client] reconnect`, `local_cursor` | true, false | `--no-reconnect` disables retries, `--local-cursor` displays the local pointer |
+| `[client] reconnect` | true | `--no-reconnect` disables retries |
+| `[client] cursor` | remote | remote, local, both. `--local-cursor` and legacy `local_cursor = true` select both |
+| `[client] position` | auto | new display relative to the host primary (auto, left, right, top, bottom) |
 | `[client] clipboard`, `[server] clipboard` | false, false | both ends must opt in |
 | `[client] view_only` | false | start in view-only mode |
 | `[client] protect_corners` | true | keep screen corners local |
 | `[client] edge_switch`, `edge_position` | false, auto | switch at the screen edge (auto, left, right, top, bottom) |
 | `[client] mirror` | false | request a mirror on connect |
 | `[server] allow_mirror` | false | let paired clients request a mirror |
+| `[server] allow_position` | false | let paired clients position their new display |
 | `[server] mirror` | false | always share the primary screen |
 | `[server] listen`, `port` | 0.0.0.0, 7290 | TCP for control, UDP for video, same port |
 | `[server] allow` | | extra networks, e.g. `192.168.1.0/24` |
 | `[server] bitrate` | 20000 | maximum video bitrate in kbit/s |
+| `[server] target_usage` | 2 on Radeon H.264, 6 elsewhere | VA encoder preset (1–7) |
+| `[server] rate_control` | auto | auto, cbr, vbr. Auto uses VBR on supported Radeon H.264 encoders with adaptation enabled, CBR elsewhere |
 | `[server] adaptive_bitrate` | true | false or `serve --fixed-bitrate` locks the rate and disables viewer caps |
 | `[client] max_bitrate` | 0 | per-host cap in kbit/s, 0 uses the server limit |
 | `[client] adaptive_bitrate`, `repair` | true, true | adjust bitrate and request missing packets |

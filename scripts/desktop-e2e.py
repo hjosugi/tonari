@@ -28,8 +28,8 @@ def launch(args, env, name, **kw):
     return job
 
 
-def wait_for(check):
-    for _ in range(100):
+def wait_for(check, timeout=10):
+    for _ in range(10 * timeout):
         if check():
             return
         time.sleep(0.1)
@@ -97,14 +97,79 @@ class Desktop:
     def paste(self, mime="text/plain;charset=utf-8"):
         return sp.check_output(["wl-paste", "-n", "--type", mime], env=self.env, timeout=4)
 
+    def monitors(self):
+        name = "org.gnome.Mutter.DisplayConfig"
+        state = self.bus.call_sync(name, "/org/gnome/Mutter/DisplayConfig", name,
+                                   "GetCurrentState", None, None, 0, 3000, None)
+        return {m[5][0][0]: m[:2] for m in state.unpack()[2]}
+
+
+def extension(host, client):
+    # Position an actual second output on every side. A single headless
+    # output cannot catch lost frames or wrong origins after a layout change.
+    primary, = host.monitors()
+    connect = [binary, "connect", "127.0.0.1", "--port", port]
+    viewer = launch([*connect, "--extend", "--size", "1280x720", "--refresh", "90",
+                     "--position", "top", "--cursor", "local", "--no-grab"], client.env, "extend.log")
+    wait_for(lambda: "display caps:" in (work/"extend.log").read_text(), timeout=30)
+    extra, = host.monitors().keys() - {primary}
+    assert host.monitors() == {primary: (0, 720), extra: (0, 0)}, host.monitors()
+    log = work/"extra.log"
+    logger = launch([binary.parent/"examples/input-logger", log, "--output="+extra],
+                    host.env, "extra-window.log")
+    wait_for(lambda: log.exists() and "ready" in log.read_text(), timeout=30)
+    client.chord(0)
+
+    def cross(dx, dy):
+        # Entry into a different surface only produces an enter event.
+        # Move one more pixel within it for a motion event.
+        host.call("NotifyPointerMotionRelative", "(dd)", (dx - 1, dy))
+        time.sleep(.1)
+        host.call("NotifyPointerMotionRelative", "(dd)", (1, 0))
+
+    for i, side in enumerate(["--below", "--right-of", "--above", "--left-of"]):
+        sp.run(["gdctl", "set", "-L", "-M", primary, "--primary", "-L", "-M",
+                extra, side, primary], env=host.env, check=True)
+        time.sleep(1)
+        x, y = 320 + i * 100, 240 + i * 40
+        client.move(x, y)
+        wait_for(lambda: f"motion {x},{y}" in log.read_text().splitlines())
+        client.click(x, y)
+        wait_for(lambda: f"button 1 at {x},{y}" in log.read_text().splitlines())
+        # Also cross the shared edge using host-side pointer input.
+        positions = host.monitors()
+        px, py = positions[primary]
+        ex, ey = positions[extra]
+        # Use the last click as the origin. Overshooting the entire desktop
+        # would clamp the pointer at the edge of the current output.
+        cross(px - ex + 450 + i - x, py - ey + 350 - y)
+        time.sleep(.1)
+        assert f"motion {450 + i},350" not in log.read_text().splitlines()
+        cross(ex - px + 50, ey - py - 50)
+        wait_for(lambda: f"motion {500 + i},300" in log.read_text().splitlines())
+    assert "restarting stalled capture" not in (work/"server.log").read_text()
+    logger.terminate()
+    logger.wait(timeout=5)
+    sp.run([*connect, "--refresh", "60", "--size", "1600x900", "--cursor", "remote", "--position", "left",
+            "--max-bitrate", "6500"], env=client.env, check=True, timeout=10)
+    wait_for(lambda: "RecordVirtual 1600x900@60.00" in (work/"server.log").read_text())
+    wait_for(lambda: (work/"extend.log").read_text().count("display caps:") == 2)
+    assert host.monitors()[primary] == (1600, 0), host.monitors()
+    viewer.terminate()
+    assert viewer.wait(timeout=6) == 0
+    wait_for(lambda: len(host.monitors()) == 1)
+    print("extended pointer, layout changes and live display options OK")
+
 
 try:
     host, client = Desktop("host"), Desktop("client")
     (work/"host/tonari/config").write_text(f"[server]\nclients = {client.pin}\n")
     (work/"client/tonari/config").write_text(f"[peers]\n127.0.0.1 = {host.pin}\n")
-    args = [binary, "-vv", "serve", "--mirror", "--clipboard", "--listen", "127.0.0.1",
+    args = [binary, "-vv", "serve", "--allow-mirror", "--clipboard", "--listen", "127.0.0.1",
             "--port", port, "--allow", "127.0.0.1"]
-    server = launch(args, host.env, "server.log")
+    server = launch([*args, "--allow-position"], host.env, "server.log")
+    wait_for(lambda: "listening on" in (work/"server.log").read_text())
+    extension(host, client)
     launch([binary.parent/"examples/input-logger", work/"input.log"], host.env, "logger.log")
     wait_for(lambda: (work/"input.log").exists())
     host.copy(b"before sharing")
@@ -196,6 +261,16 @@ try:
     for log in ["gui.log", "server.log"]:
         assert "new host selection" not in (work/log).read_text()
     print("automatic reconnect and exit OK")
+    # The restarted server permits mirrors, but has not opted into placement.
+    primary, = host.monitors()
+    gui = launch([binary, "connect", "127.0.0.1", "--port", port, "--position", "top",
+                  "--size", "1280x720"], client.env, "denied.log")
+    wait_for(lambda: "display caps:" in (work/"denied.log").read_text(), timeout=30)
+    assert host.monitors()[primary] != (0, 720), "unexpected display placement"
+    gui.terminate()
+    assert gui.wait(timeout=6) == 0
+    wait_for(lambda: len(host.monitors()) == 1)
+    print("placement opt-out OK")
     client.copy(png, "image/png")
     off = [arg for arg in args_client if arg != "--clipboard"]
     gui = launch([*off, "--no-reconnect"], client.env, "off.log")

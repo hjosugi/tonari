@@ -5,8 +5,11 @@
 //! - sender: pipewiresrc takes mutter's DMA-BUFs (no valve: a valve sends
 //!   RECONFIGURE upstream on every toggle and pipewiresrc answers that by
 //!   reconnecting the stream, losing the frame it resends while the screen is
-//!   static; pausing drops buffers in a pad probe instead); vapostproc converts to NV12
-//!   on the GPU; the VA-API encoder runs CBR with no B-frames, one reference
+//!   static; pausing drops buffers in a pad probe instead). Use the system
+//!   clock: Mutter can pause and replace the PipeWire buffers during monitor
+//!   layout changes, stalling a pipeline driven by the stream's clock.
+//!   vapostproc converts to NV12
+//!   on the GPU; the VA-API encoder uses no B-frames, one reference
 //!   frame and a small coded picture buffer, so each frame leaves as soon as
 //!   it is encoded and keyframes do not arrive as one long burst; RTP packets
 //!   fit a 1280-byte tunnel MTU (WireGuard/Tailscale).
@@ -16,7 +19,7 @@
 
 use std::time::{Duration, Instant};
 
-/// Adapt the per-display CBR target, never the size or lifetime of the monitor.
+/// Adapt the per-display bitrate, never the size or lifetime of the monitor.
 pub struct RateControl {
     ceiling: u32,
     limit: u32,
@@ -165,14 +168,76 @@ pub fn cpb_kbit(bitrate_kbps: u32, fps: f64) -> u32 {
     ((f64::from(bitrate_kbps) * 4.0 / fps.max(1.0)) as u32).max(200)
 }
 
+#[derive(Debug, Copy, Clone, clap::ValueEnum)]
+pub enum RateMode {
+    Auto,
+    Cbr,
+    Vbr,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct EncoderSettings {
+    pub target_usage: u32,
+    pub vbr: bool,
+}
+
+impl EncoderSettings {
+    pub fn detect(
+        codec: Codec,
+        usage: Option<u32>,
+        mode: RateMode,
+        adaptive: bool,
+    ) -> anyhow::Result<Self> {
+        use gstreamer::{ElementFactory, glib::EnumClass, prelude::*};
+        let factory = ElementFactory::find(codec.encoder)
+            .ok_or_else(|| anyhow::anyhow!("missing encoder {}", codec.encoder))?;
+        let encoder = factory.create().build()?;
+        // The VA plugin registers rate-control values per device. A plugin
+        // version check alone cannot tell us whether VBR is supported.
+        let vbr = encoder.find_property("target-percentage").is_some()
+            && encoder
+                .find_property("rate-control")
+                .and_then(|p| EnumClass::with_type(p.value_type()))
+                .is_some_and(|e| e.value_by_nick("vbr").is_some());
+        Self::select(codec, factory.longname(), usage, mode, adaptive, vbr)
+    }
+
+    fn select(
+        codec: Codec,
+        name: &str,
+        usage: Option<u32>,
+        mode: RateMode,
+        adaptive: bool,
+        supports_vbr: bool,
+    ) -> anyhow::Result<Self> {
+        // On the Radeon H.264 encoder, preset 2 is substantially faster than
+        // 6 at 1080p. Avoid padding small desktop updates to the CBR target.
+        let radeon = codec == H264 && name.contains("AMD Radeon");
+        let vbr = match mode {
+            RateMode::Auto => radeon && adaptive && supports_vbr,
+            RateMode::Cbr => false,
+            RateMode::Vbr => {
+                anyhow::ensure!(
+                    supports_vbr,
+                    "{name} does not support VBR with target-percentage"
+                );
+                true
+            }
+        };
+        Ok(Self {
+            target_usage: usage.unwrap_or(if radeon { 2 } else { 6 }).clamp(1, 7),
+            vbr,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SenderSettings {
     pub fec: bool,
     pub codec: Codec,
     pub bitrate_kbps: u32,
     pub fps: f64,
-    /// 1 (best quality) to 7 (fastest).
-    pub target_usage: u32,
+    pub encoder: EncoderSettings,
     /// Resend the last frame this often when the screen is static, so a
     /// requested keyframe arrives quickly. 0 disables.
     pub keepalive_ms: u32,
@@ -181,6 +246,11 @@ pub struct SenderSettings {
 
 pub fn sender_description(node_id: u32, s: &SenderSettings) -> String {
     let c = s.codec;
+    let rate = if s.encoder.vbr {
+        "vbr target-percentage=100"
+    } else {
+        "cbr"
+    };
     let scale = s
         .mirror_size
         .map(|(w, h)| format!(",width={w},height={h},pixel-aspect-ratio=1/1"))
@@ -191,11 +261,11 @@ pub fn sender_description(node_id: u32, s: &SenderSettings) -> String {
         ""
     };
     format!(
-        "pipewiresrc name=src path={node_id} do-timestamp=true keepalive-time={keepalive} \
+        "pipewiresrc name=src path={node_id} provide-clock=false do-timestamp=true keepalive-time={keepalive} \
          ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
          ! vapostproc \
          ! video/x-raw(memory:VAMemory),format=NV12{scale} \
-         ! {enc} name=enc rate-control=cbr bitrate={bitrate} cpb-size={cpb} b-frames=0 ref-frames=1 \
+         ! {enc} name=enc rate-control={rate} bitrate={bitrate} cpb-size={cpb} b-frames=0 ref-frames=1 \
            key-int-max=1024 target-usage={tu} \
          ! {parse} config-interval=-1 \
          ! {pay} name=pay pt={pt} mtu={mtu} config-interval=-1{pay_extra} \
@@ -204,7 +274,7 @@ pub fn sender_description(node_id: u32, s: &SenderSettings) -> String {
         enc = c.encoder,
         bitrate = s.bitrate_kbps,
         cpb = cpb_kbit(s.bitrate_kbps, s.fps),
-        tu = s.target_usage,
+        tu = s.encoder.target_usage,
         parse = c.parser,
         pay = c.payloader,
         pt = RTP_PT,
@@ -295,6 +365,38 @@ mod tests {
     }
 
     #[test]
+    fn encoder_defaults_follow_the_device_and_respect_overrides() {
+        use RateMode::*;
+        let amd = "VA-API H.264 Encoder in AMD Radeon Graphics";
+        let select = |name, user, mode, adaptive, vbr| {
+            EncoderSettings::select(H264, name, user, mode, adaptive, vbr).unwrap()
+        };
+        let fast = select(amd, None, Auto, true, true);
+        assert_eq!(fast.target_usage, 2);
+        assert!(fast.vbr);
+        assert!(!select(amd, None, Auto, true, false).vbr);
+        assert!(!select(amd, None, Auto, false, true).vbr);
+        assert_eq!(
+            select(amd, Some(5), Cbr, true, true),
+            EncoderSettings {
+                target_usage: 5,
+                vbr: false
+            }
+        );
+        let original = EncoderSettings {
+            target_usage: 6,
+            vbr: false,
+        };
+        assert_eq!(select("Intel", None, Auto, true, true), original);
+        assert_eq!(
+            EncoderSettings::select(H265, amd, None, Auto, true, true).unwrap(),
+            original
+        );
+        assert!(select("Intel", None, Vbr, true, true).vbr);
+        assert!(EncoderSettings::select(H264, amd, None, Vbr, true, false).is_err());
+    }
+
+    #[test]
     fn sender_is_low_latency() {
         let d = sender_description(
             42,
@@ -303,18 +405,23 @@ mod tests {
                 fec: false,
                 bitrate_kbps: 20000,
                 fps: 60.0,
-                target_usage: 6,
+                encoder: EncoderSettings {
+                    target_usage: 6,
+                    vbr: false,
+                },
                 keepalive_ms: 100,
                 mirror_size: None,
             },
         );
         for needle in [
             "path=42",
+            "provide-clock=false",
             "max-size-buffers=1",
             "leaky=downstream",
             "b-frames=0",
             "ref-frames=1",
             "rate-control=cbr",
+            "target-usage=6",
             "bitrate=20000",
             "cpb-size=1333",
             "aggregate-mode=zero-latency",
@@ -331,13 +438,18 @@ mod tests {
                 fec: true,
                 bitrate_kbps: 10000,
                 fps: 60.0,
-                target_usage: 6,
+                encoder: EncoderSettings {
+                    target_usage: 2,
+                    vbr: true,
+                },
                 keepalive_ms: 0,
                 mirror_size: Some((1280, 720)),
             },
         );
         assert!(
             d.contains("width=1280,height=720")
+                && d.contains("rate-control=vbr target-percentage=100")
+                && d.contains("target-usage=2")
                 && d.contains("mtu=1189")
                 && d.contains("vah265enc")
                 && d.contains("rtph265pay")

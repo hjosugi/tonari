@@ -223,6 +223,19 @@ tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元�
 - 「切断」はウィンドウを残し、「終了」は閉じます。通信が切れたときは既定で自動再接続します。「切断」後は「再接続」を押すまで待機します。
 - 「保存して適用」で接続先とポートごとに `~/.local/state/tonari/view-*.ini` に保存します。起動時はコマンドライン、保存した設定、`[client]` の順に優先します。`--extend` で拡張を指定できます。
 
+### 拡張画面でポインターが遅いとき
+
+まず手元のマウスだけで、描画負荷を下げて試します。映像をクリックし、閲覧専用がオフになっていることを確認してください。
+
+```sh
+tonari connect e14 --extend --size 1280x720 --refresh 60 --cursor local --no-edge --stats
+```
+
+- `--cursor local` は手元で即座にポインターを描きます。接続先のマウスも使う場合は `both`、接続先の形状だけを表示する場合は `remote` を選びます。旧サーバーでは `local` でも両方が見える場合があります。
+- 歯車から手元のモニター、追加画面の位置、解像度、Hz（空欄で自動）、カーソル、転送量を選べます。同じ接続先に再度 `connect` すると、開いているウィンドウに指定した表示設定を反映します。画面モードや映像へのカーソル合成が変わると再接続します。例として `tonari connect e14 --size 1920x1080 --refresh 59.94 --max-bitrate 8000` で解像度、Hz、上限を変更できます。
+- `--position right` は本体の右側に追加画面を置きます。接続先で `[server] allow_position = true` または `serve --allow-position` が必要です。登録済み端末に一時的な配置変更を許可します。追加前に有効な画面が 1 枚の場合だけ適用し、変更できない場合は GNOME の配置を維持します。
+- この配置で本体のマウスを追加画面へ動かすには、本体画面の右端を越えます。手元のマウスで本体まで操作する場合は、上記の「画面端」の許可を確認し、`--no-edge` を `--edge auto` または `--edge left` に変えます。
+
 両端を 0.3.0 以降に更新し、接続先の `[server]` に `clipboard = true` を追加して `systemctl --user restart tonari.service` を実行します。接続元の「クリップボードを共有」もオンにします。両端の `--clipboard` でも有効にできます。
 
 - 接続元からは Ctrl+V、Ctrl+Shift+V、Shift+Insert で送ります。接続先で新しくコピーした内容は接続元のクリップボードを置き換えます。接続時に既存の内容は送信しません。
@@ -248,17 +261,22 @@ tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元�
 | `[client] monitor` | 0 | 使う手元のモニター |
 | `[client] size`, `refresh` | 手元のモニターの値 | リモートのモニターのモード。例: `2560x1440` |
 | `[client] windowed`, `grab_shortcuts`, `stats` | false, true, false | |
-| `[client] reconnect`, `local_cursor` | true, false | `--no-reconnect` で自動再接続を無効化、`--local-cursor` で手元のカーソルを表示 |
+| `[client] reconnect` | true | `--no-reconnect` で自動再接続を無効化 |
+| `[client] cursor` | remote | remote, local, both。`--local-cursor` と旧設定 `local_cursor = true` は both 相当 |
+| `[client] position` | auto | 本体から見た追加画面の位置。auto, left, right, top, bottom |
 | `[client] clipboard`, `[server] clipboard` | false, false | 両端で許可した場合のみ共有 |
 | `[client] view_only` | false | 閲覧専用で開始 |
 | `[client] protect_corners` | true | 画面の両隅を切り替え対象から除外 |
 | `[client] edge_switch`, `edge_position` | false, auto | 画面端で切り替える。位置は auto, left, right, top, bottom |
 | `[client] mirror` | false | 接続元からミラーを要求する |
 | `[server] allow_mirror` | false | 登録済みクライアントにミラー要求を許可する |
+| `[server] allow_position` | false | 登録済みクライアントに追加画面の配置を許可する |
 | `[server] mirror` | false | すべての接続で本体のプライマリ画面を共有する |
 | `[server] listen`, `port` | 0.0.0.0, 7290 | 制御は TCP、映像は UDP、同じ番号 |
 | `[server] allow` | | 追加で許可するネットワーク。例: `192.168.1.0/24` |
 | `[server] bitrate` | 20000 | 映像ビットレートの上限（kbit/s） |
+| `[server] target_usage` | Radeon H.264 は 2、他は 6 | VA エンコーダーのプリセット（1〜7） |
+| `[server] rate_control` | auto | auto, cbr, vbr。自動調整中の対応 Radeon H.264 では可変、それ以外は固定 |
 | `[server] adaptive_bitrate` | true | false または `serve --fixed-bitrate` で固定し、接続元からの上限変更も無効化 |
 | `[client] max_bitrate` | 0 | 接続先ごとの上限（kbit/s）。0 で接続先の値を使用 |
 | `[client] adaptive_bitrate`, `repair` | true, true | ビットレートの自動調整、欠落パケットの再送 |

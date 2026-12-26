@@ -65,6 +65,8 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
     }));
     let hello = Hello {
         edge: false,
+        hide_cursor: false,
+        position: None,
         mirror: opts.mirror,
         width: opts.size.0,
         height: opts.size.1,

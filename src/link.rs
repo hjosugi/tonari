@@ -26,6 +26,7 @@ pub enum LinkEvent {
     /// Video is about to flow to `udp`.
     Ready {
         mirror: bool,
+        position: Option<proto::Side>,
         input_only: bool,
         max_kbps: u32,
         repair: bool,
@@ -49,6 +50,8 @@ pub enum LinkEvent {
 
 pub struct Hello {
     pub edge: bool,
+    pub position: Option<proto::Side>,
+    pub hide_cursor: bool,
     pub mirror: bool,
     pub width: u32,
     pub height: u32,
@@ -345,6 +348,8 @@ impl Link {
                         v: proto::PROTOCOL_VERSION,
                         mirror: i.hello.mirror,
                         edge: i.hello.edge,
+                        hide_cursor: i.hello.hide_cursor,
+                        position: i.hello.position,
                         repair: true,
                         fec: true,
                         w: i.hello.width,
@@ -362,6 +367,7 @@ impl Link {
             }
             Msg::Ready {
                 max_kbps,
+                position,
                 repair,
                 fec,
                 input_only,
@@ -393,6 +399,7 @@ impl Link {
                 match udp {
                     Ok(udp) => events.push(LinkEvent::Ready {
                         max_kbps,
+                        position,
                         repair,
                         fec,
                         input_only,

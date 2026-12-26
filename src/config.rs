@@ -74,6 +74,10 @@ impl Config {
                 && matches!(
                     key.as_str(),
                     "size"
+                        | "refresh"
+                        | "monitor"
+                        | "position"
+                        | "cursor"
                         | "mirror"
                         | "windowed"
                         | "edge_switch"
@@ -180,7 +184,11 @@ mod tests {
             view_path("../../test", 1).parent(),
             Some(state_dir().as_path())
         );
-        let mut c = Config::parse("[client]\nsize=1280x720\n[server]\nclipboard=false");
+        let mut c = Config::parse("[client]\nsize=1280x720\nrefresh=90\n[server]\nclipboard=false");
+        c.merge_view("[client]\nrefresh=auto\nmonitor=1\ncursor=local");
+        assert_eq!(c.get("client", "refresh"), Some("auto"));
+        assert_eq!(c.get("client", "monitor"), Some("1"));
+        assert_eq!(c.get("client", "cursor"), Some("local"));
         c.merge_view("[client]\nsize=auto\nreconnect=false\nrepair=false\nadaptive_bitrate=false\nmax_bitrate=8000\nview_only=true\nprotect_corners=false\nhost=other\n[server]\nclipboard=true\n[peers]\nlocalhost=x");
         assert_eq!(c.get("client", "size"), Some("auto"));
         assert_eq!(c.get("client", "reconnect"), Some("false"));

@@ -25,8 +25,67 @@ use crate::media;
 use crate::proto::Msg;
 use crate::receiver::{Receiver, ReceiverEvent};
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
+)]
+pub enum CursorMode {
+    Remote,
+    Local,
+    Both,
+}
+
+// Only explicit CLI choices go to an already running window. Re-reading the
+// defaults there would reset live settings or silently restore input.
+#[derive(serde::Serialize, serde::Deserialize, Default, PartialEq)]
+pub struct ViewUpdate {
+    pub position: Option<crate::proto::Side>,
+    pub monitor: Option<u32>,
+    pub size: Option<(u32, u32)>,
+    pub refresh: Option<f64>,
+    pub max_kbps: Option<u32>,
+    pub cursor: Option<CursorMode>,
+    pub edge: Option<bool>,
+    pub side: Option<crate::proto::Side>,
+    pub stats: bool,
+    pub windowed: bool,
+    pub no_grab: bool,
+}
+
+impl ViewUpdate {
+    fn apply(&self, c: &Client) -> ConnectOptions {
+        let mut next = c.opts.clone();
+        next.position = self.position.or(next.position);
+        next.monitor = self.monitor.unwrap_or(next.monitor);
+        next.size = self.size.or(next.size);
+        next.refresh = self.refresh.or(next.refresh);
+        next.max_kbps = self.max_kbps.unwrap_or(next.max_kbps);
+        next.cursor = self.cursor.unwrap_or(next.cursor);
+        if let Some(edge) = self.edge {
+            next.edge = edge;
+            if edge {
+                next.side = self.side;
+            }
+        }
+        next.windowed = self.windowed || !c.window.is_fullscreen();
+        next.stats = self.stats || c.stats.is_visible();
+        next.grab_shortcuts &= !self.no_grab;
+        next
+    }
+}
+
+impl CursorMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Local => "local",
+            Self::Both => "both",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ConnectOptions {
+    pub position: Option<crate::proto::Side>,
     pub repair: bool,
     pub adaptive: bool,
     pub max_kbps: u32,
@@ -36,7 +95,7 @@ pub struct ConnectOptions {
     pub view_only: bool,
     pub side: Option<crate::proto::Side>,
     pub reconnect: bool,
-    pub local_cursor: bool,
+    pub cursor: CursorMode,
     pub clipboard: bool,
     pub tls: openssl::ssl::SslContext,
     pub host: String,
@@ -155,7 +214,13 @@ fn local_mode(opts: &ConnectOptions) -> (u32, u32, f64, Option<gdk::Monitor>) {
     (w & !1, h & !1, hz, monitor)
 }
 
-pub fn run(opts: ConnectOptions, host_ip: IpAddr, client_id: String) -> anyhow::Result<()> {
+pub fn run(
+    opts: ConnectOptions,
+    host_ip: IpAddr,
+    client_id: String,
+    update: ViewUpdate,
+    explicit_mode: bool,
+) -> anyhow::Result<()> {
     gstreamer::init()?;
     let app = gtk4::Application::builder()
         .application_id(crate::APP_ID)
@@ -188,21 +253,61 @@ pub fn run(opts: ConnectOptions, host_ip: IpAddr, client_id: String) -> anyhow::
     }
     // A second invocation for the same peer can change capture mode without
     // spawning a competing client. Never retarget an active input session.
-    let mode = if opts.mirror { "mirror" } else { "extend" };
+    let mode = if !explicit_mode && update != ViewUpdate::default() {
+        "keep"
+    } else if opts.mirror {
+        "mirror"
+    } else {
+        "extend"
+    };
     let view_only = opts.view_only;
     let endpoint = format!("{}:{}", opts.host, opts.port);
     let expected = endpoint.clone();
     app.connect_command_line(move |app, cmd| {
         let args = cmd.arguments();
-        if !(args.len() == 3 || (args.len() == 4 && args[3] == "view"))
+        if !(3..=5).contains(&args.len())
             || args[1] != expected.as_str()
+            || !matches!(args[2].to_str(), Some("mirror" | "extend" | "keep"))
+            || (args.len() >= 4 && !matches!(args[3].to_str(), Some("view" | "keep")))
         {
             return glib::ExitCode::FAILURE;
         }
         if let Some(c) = state.borrow().as_ref() {
-            let mirror = args[2] == "mirror";
+            let mirror = if args[2] == "keep" {
+                c.borrow().opts.mirror
+            } else {
+                args[2] == "mirror"
+            };
             // A second invocation can restrict input, never restore it silently.
-            let view = args.len() == 4 && !c.borrow().opts.view_only;
+            let view = args.len() >= 4 && args[3] == "view" && !c.borrow().opts.view_only;
+            if let Some(json) = args.get(4) {
+                let Some(update) = json
+                    .to_str()
+                    .and_then(|text| serde_json::from_str::<ViewUpdate>(text).ok())
+                else {
+                    return glib::ExitCode::FAILURE;
+                };
+                let mut next = update.apply(&c.borrow());
+                if mirror
+                    && !next.mirror
+                    && c.borrow()
+                        .link
+                        .as_ref()
+                        .is_some_and(|l| l.is_ready() && !l.allows_mirror())
+                {
+                    c.borrow().notice("接続先がミラー共有を許可していません");
+                    return glib::ExitCode::FAILURE;
+                }
+                next.mirror = mirror;
+                next.view_only |= view;
+                let window = c.borrow().window.clone();
+                settings::apply_options(c, next);
+                if c.borrow().link.is_none() && c.borrow().retry.is_none() {
+                    Client::restart(c);
+                }
+                window.present();
+                return glib::ExitCode::SUCCESS;
+            }
             if view {
                 c.borrow_mut().set_view_only(true);
             }
@@ -226,7 +331,12 @@ pub fn run(opts: ConnectOptions, host_ip: IpAddr, client_id: String) -> anyhow::
         glib::ExitCode::SUCCESS
     });
     let mut args = vec!["tonari", &endpoint, mode];
-    if view_only {
+    let json;
+    if update != ViewUpdate::default() {
+        json = serde_json::to_string(&update)?;
+        args.push(if view_only { "view" } else { "keep" });
+        args.push(&json);
+    } else if view_only {
         args.push("view");
     }
     anyhow::ensure!(
@@ -496,6 +606,8 @@ impl Client {
         )));
         let weak = c.weak.clone();
         let hello = Hello {
+            position: c.opts.position.filter(|_| !c.opts.mirror),
+            hide_cursor: c.opts.cursor == CursorMode::Local,
             edge: c.opts.edge && !c.opts.mirror,
             mirror: c.opts.mirror,
             width: w,
@@ -548,6 +660,7 @@ impl Client {
         match ev {
             LinkEvent::Ready {
                 max_kbps,
+                position,
                 repair,
                 fec,
                 input_only,
@@ -644,6 +757,14 @@ impl Client {
                 c.focus_changed();
                 c.retry_delay = Duration::from_millis(500);
                 c.set_status(None);
+                if !mirror && c.opts.position.is_some() && c.opts.position != position {
+                    c.notice(
+                        "配置を変更できません。接続先の allow_position と画面数を確認してください",
+                    );
+                }
+                if cursor && c.opts.cursor == CursorMode::Local {
+                    c.notice("接続先が手元だけの表示に未対応のため、両方のカーソルを表示します");
+                }
                 if !c.opts.view_only && c.opts.clipboard && !clipboard {
                     c.notice("接続先のクリップボード共有が無効です。設定をご確認ください");
                 }
@@ -758,7 +879,14 @@ impl Client {
     }
 
     fn set_cursor_hidden(&mut self, hidden: bool) {
-        let hide = hidden && self.cursor && !self.opts.local_cursor && self.window.is_active();
+        let hide = hidden
+            && self.cursor
+            && self.opts.cursor == CursorMode::Remote
+            && self.window.is_active()
+            && self
+                .receiver
+                .as_ref()
+                .is_some_and(Receiver::has_recent_frame);
         if self.cursor_hidden != hide {
             self.cursor_hidden = hide;
             self.picture
@@ -770,6 +898,7 @@ impl Client {
         if self.on_peer {
             return;
         }
+        self.pointer = (-1., -1.);
         self.video_focus = false;
         self.focus_changed();
     }
@@ -792,6 +921,7 @@ impl Client {
             && self.receiver.is_some();
         if !active {
             self.video_focus = false;
+            self.pointer = (-1., -1.);
         }
         if !self.video_focus && !self.on_peer {
             self.release_remote();
@@ -1072,6 +1202,8 @@ impl Client {
             Hotkey::Fullscreen => {
                 if window.is_fullscreen() {
                     window.unfullscreen();
+                } else if let Some(monitor) = local_mode(&this.borrow().opts).3 {
+                    window.fullscreen_on_monitor(&monitor);
                 } else {
                     window.fullscreen();
                 }

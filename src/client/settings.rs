@@ -1,5 +1,5 @@
 //! Local window chrome lives outside the video input controller.
-use super::{Client, Shared, local_mode};
+use super::{Client, CursorMode, Shared, local_mode};
 use crate::{config, inputmap::Hotkey, proto};
 use gtk4::{gdk, gio, glib, prelude::*};
 
@@ -60,8 +60,13 @@ fn save(opts: &super::ConnectOptions) -> anyhow::Result<()> {
     let size = opts
         .size
         .map_or_else(|| "auto".into(), |(w, h)| format!("{w}x{h}"));
+    let refresh = opts
+        .refresh
+        .map_or_else(|| "auto".into(), |hz| hz.to_string());
     let text = format!(
-        "[client]\nsize = {size}\nmirror = {}\nedge_switch = {}\nedge_position = {}\nprotect_corners = {}\nview_only = {}\nwindowed = {}\ngrab_shortcuts = {}\nlocal_cursor = {}\nclipboard = {}\nreconnect = {}\nstats = {}\nrepair = {}\nadaptive_bitrate = {}\nmax_bitrate = {}\n",
+        "[client]\nsize = {size}\nrefresh = {refresh}\nmonitor = {}\nposition = {}\nmirror = {}\nedge_switch = {}\nedge_position = {}\nprotect_corners = {}\nview_only = {}\nwindowed = {}\ngrab_shortcuts = {}\ncursor = {}\nlocal_cursor = {}\nclipboard = {}\nreconnect = {}\nstats = {}\nrepair = {}\nadaptive_bitrate = {}\nmax_bitrate = {}\n",
+        opts.monitor,
+        opts.position.map_or("auto", |s| s.name()),
         opts.mirror,
         opts.edge,
         opts.side.map_or("auto", |s| s.name()),
@@ -69,7 +74,8 @@ fn save(opts: &super::ConnectOptions) -> anyhow::Result<()> {
         opts.view_only,
         opts.windowed,
         opts.grab_shortcuts,
-        opts.local_cursor,
+        opts.cursor.name(),
+        opts.cursor != CursorMode::Remote,
         opts.clipboard,
         opts.reconnect,
         opts.stats,
@@ -122,7 +128,9 @@ pub(super) fn show(this: &Shared) {
             .wrap(true)
             .xalign(0.)
             .build();
-        l.add_css_class(class);
+        if !class.is_empty() {
+            l.add_css_class(class);
+        }
         list.append(&l);
         l
     };
@@ -165,6 +173,51 @@ pub(super) fn show(this: &Shared) {
     let reconnect = check("接続が切れたら自動で再接続", opts.reconnect);
     heading("画面");
     let mirror = check("接続先のメイン画面をミラー共有", opts.mirror);
+    let sides = [
+        None,
+        Some(proto::Side::Left),
+        Some(proto::Side::Right),
+        Some(proto::Side::Top),
+        Some(proto::Side::Bottom),
+    ];
+    let position = gtk4::DropDown::from_strings(&[
+        "接続先の設定に従う",
+        "メイン画面の左",
+        "メイン画面の右",
+        "メイン画面の上",
+        "メイン画面の下",
+    ]);
+    position.set_selected(sides.iter().position(|s| *s == opts.position).unwrap() as u32);
+    mirror
+        .bind_property("active", &position, "sensitive")
+        .invert_boolean()
+        .sync_create()
+        .build();
+    label("追加画面の位置", "").set_mnemonic_widget(Some(&position));
+    list.append(&position);
+    label(
+        "配置の指定には接続先の allow_position が必要です。追加前に有効な画面が 1 枚のときに適用します。",
+        "tonari-hint",
+    );
+    let monitors = WidgetExt::display(&parent).monitors();
+    let names = gtk4::StringList::new(&[]);
+    for monitor in monitors.iter::<gdk::Monitor>().flatten() {
+        let name = monitor
+            .connector()
+            .or_else(|| monitor.model())
+            .unwrap_or_default();
+        names.append(&format!(
+            "{}  {} × {}",
+            name,
+            monitor.geometry().width(),
+            monitor.geometry().height()
+        ));
+    }
+    let display = gtk4::DropDown::new(Some(names), None::<gtk4::Expression>);
+    display.set_selected(opts.monitor.min(monitors.n_items().saturating_sub(1)));
+    label("手元の画面（全画面表示と自動設定に使用）", "").set_mnemonic_widget(Some(&display));
+    list.append(&display);
+    label("解像度", "");
     let sizes = [
         "自動（手元の画面）",
         "1280x720",
@@ -195,8 +248,22 @@ pub(super) fn show(this: &Shared) {
     size.connect_selected_notify(move |s| field.set_visible(s.selected() == other));
     list.append(&size);
     list.append(&custom);
+    label("拡張画面のリフレッシュレート（Hz）", "");
+    let refresh = gtk4::Entry::builder()
+        .placeholder_text("自動（手元の画面に合わせる）")
+        .input_purpose(gtk4::InputPurpose::Number)
+        .build();
+    if let Some(hz) = opts.refresh {
+        refresh.set_text(&hz.to_string());
+    }
+    mirror
+        .bind_property("active", &refresh, "sensitive")
+        .invert_boolean()
+        .sync_create()
+        .build();
+    list.append(&refresh);
     label(
-        "ミラーでは映像の上限、拡張では仮想画面の解像度です。方式や解像度の変更時は再接続します。",
+        "拡張は 1〜360 Hz、空欄で自動です。重いときは 60 Hz を試してください。ミラーでは解像度が映像の上限になり、Hz は接続先の値を使います。画面の変更時は再接続します。",
         "tonari-hint",
     );
     let full = check("全画面で表示", parent.is_fullscreen());
@@ -207,7 +274,7 @@ pub(super) fn show(this: &Shared) {
         caps.push(opts.max_kbps);
         caps.sort_unstable();
     }
-    let names: Vec<_> = caps
+    let mut names: Vec<_> = caps
         .iter()
         .map(|&cap| {
             if cap == 0 {
@@ -217,9 +284,19 @@ pub(super) fn show(this: &Shared) {
             }
         })
         .collect();
+    names.push("上限を指定（kbit/s）".into());
     let cap = gtk4::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
     cap.set_selected(caps.iter().position(|v| *v == opts.max_kbps).unwrap_or(0) as u32);
     list.append(&cap);
+    let custom_cap = gtk4::Entry::builder()
+        .visible(false)
+        .input_purpose(gtk4::InputPurpose::Digits)
+        .placeholder_text("500〜500000 kbit/s")
+        .build();
+    let field = custom_cap.clone();
+    let other_cap = caps.len() as u32;
+    cap.connect_selected_notify(move |s| field.set_visible(s.selected() == other_cap));
+    list.append(&custom_cap);
     let adaptive = check("混雑時にビットレートを自動調整", opts.adaptive);
     let repair = check("欠けた映像パケットを再送", opts.repair);
     if connected && !c.supports_repair {
@@ -250,13 +327,6 @@ pub(super) fn show(this: &Shared) {
         "tonari-hint",
     );
     let edge = check("画面端から接続先の本体へ移動", opts.edge);
-    let sides = [
-        None,
-        Some(proto::Side::Left),
-        Some(proto::Side::Right),
-        Some(proto::Side::Top),
-        Some(proto::Side::Bottom),
-    ];
     let side = gtk4::DropDown::from_strings(&[
         "自動（接続先のディスプレイ設定）",
         "この PC の左",
@@ -265,6 +335,7 @@ pub(super) fn show(this: &Shared) {
         "この PC の下",
     ]);
     side.set_selected(sides.iter().position(|s| *s == opts.side).unwrap_or(0) as u32);
+    label("手元から接続先の本体へ移る方向", "").set_mnemonic_widget(Some(&side));
     list.append(&side);
     let corners = check("画面の隅では切り替えない", opts.protect_corners);
     let status = if c.edge_ready {
@@ -277,7 +348,16 @@ pub(super) fn show(this: &Shared) {
         "ミラー時は位置を指定してください。切り替えには GNOME の入力共有許可が必要です。"
     };
     label(status, "tonari-hint");
-    let cursor = check("手元のカーソルも表示", opts.local_cursor);
+    label("カーソルの表示", "");
+    let cursors = [CursorMode::Remote, CursorMode::Local, CursorMode::Both];
+    let cursor =
+        gtk4::DropDown::from_strings(&["接続先（形状も反映）", "手元だけ（遅延を抑える）", "両方"]);
+    cursor.set_selected(cursors.iter().position(|m| *m == opts.cursor).unwrap() as u32);
+    list.append(&cursor);
+    label(
+        "接続先のマウスも使う場合は「接続先」か「両方」を選びます。「手元だけ」への切り替えと解除は再接続します。",
+        "tonari-hint",
+    );
     let grab = check(
         "映像をクリックしてショートカットを転送",
         opts.grab_shortcuts,
@@ -295,7 +375,7 @@ pub(super) fn show(this: &Shared) {
         },
         "tonari-hint",
     );
-    for control in [&edge, &cursor, &grab, &clipboard] {
+    for control in [&edge, &grab, &clipboard] {
         view.bind_property("active", control, "sensitive")
             .invert_boolean()
             .sync_create()
@@ -342,7 +422,25 @@ pub(super) fn show(this: &Shared) {
                 _ => return fail("幅と高さは 64〜8192 の偶数で指定してください。"),
             }
         };
-        next.max_kbps = caps[cap.selected() as usize];
+        next.position = sides[position.selected() as usize];
+        next.monitor = display.selected();
+        if next.monitor >= monitors.n_items() {
+            return fail("手元の画面を選び直してください。");
+        }
+        next.refresh = if refresh.text().trim().is_empty() {
+            None
+        } else if let Ok(hz) = proto::parse_refresh(&refresh.text()) {
+            Some(hz)
+        } else {
+            return fail("リフレッシュレートは 1〜360 Hz で指定してください。");
+        };
+        next.max_kbps = match caps.get(cap.selected() as usize) {
+            Some(&kbps) => kbps,
+            None => match crate::parse_max_bitrate(&custom_cap.text()) {
+                Ok(kbps @ 500..) => kbps,
+                _ => return fail("上限は 500〜500000 kbit/s で指定してください。"),
+            },
+        };
         next.adaptive = adaptive.is_active();
         next.repair = repair.is_active();
         next.mirror = mirror.is_active();
@@ -354,7 +452,7 @@ pub(super) fn show(this: &Shared) {
         next.stats = stats.is_active();
         next.reconnect = reconnect.is_active();
         next.grab_shortcuts = grab.is_active();
-        next.local_cursor = cursor.is_active();
+        next.cursor = cursors[cursor.selected() as usize];
         next.clipboard = clipboard.is_active();
         if next.mirror
             && !opts.mirror
@@ -369,38 +467,10 @@ pub(super) fn show(this: &Shared) {
         if save(&next).is_err() {
             return fail("設定を保存できません。保存先の権限を確認してください。");
         }
-        let restart = next.size != opts.size
-            || next.mirror != opts.mirror
-            || (!next.mirror && next.edge != opts.edge);
-        let (w, h, hz, _) = local_mode(&next);
-        {
-            let mut c = this.borrow_mut();
-            c.request = (w, h, hz);
-            c.stats.set_visible(next.stats);
-            c.set_cursor_hidden(false);
-            c.opts = next;
-            c.view_indicator.set_visible(view.is_active());
-            if !c.opts.reconnect
-                && let Some(retry) = c.retry.take()
-            {
-                retry.remove();
-                c.set_status(Some("自動再接続を停止しました。設定から再接続できます"));
-            }
-        }
         if let Some(d) = d.upgrade() {
             d.close();
         }
-        if full.is_active() != parent.is_fullscreen() {
-            Client::hotkey(&this, Hotkey::Fullscreen);
-        }
-        if restart {
-            Client::restart(&this);
-        } else {
-            let mut c = this.borrow_mut();
-            c.sync_video();
-            c.sync_edge();
-            c.focus_changed();
-        }
+        apply_options(&this, next);
     });
     let esc = gtk4::EventControllerKey::new();
     let d = dialog.downgrade();
@@ -415,4 +485,45 @@ pub(super) fn show(this: &Shared) {
     });
     dialog.add_controller(esc);
     dialog.present();
+}
+
+pub(super) fn apply_options(this: &Shared, next: super::ConnectOptions) {
+    let (w, h, hz, monitor) = local_mode(&next);
+    let previous = this.borrow().request;
+    let opts = this.borrow().opts.clone();
+    let parent = this.borrow().window.clone();
+    let full = !next.windowed;
+    let restart = (w, h) != (previous.0, previous.1)
+        || next.mirror != opts.mirror
+        || (next.cursor == CursorMode::Local) != (opts.cursor == CursorMode::Local)
+        || (!next.mirror
+            && (next.edge != opts.edge || next.position != opts.position || hz != previous.2));
+    let move_fullscreen = full && next.monitor != opts.monitor;
+    {
+        let mut c = this.borrow_mut();
+        c.request = (w, h, hz);
+        c.stats.set_visible(next.stats);
+        c.set_cursor_hidden(false);
+        c.opts = next;
+        c.view_indicator.set_visible(c.opts.view_only);
+        if !c.opts.reconnect
+            && let Some(retry) = c.retry.take()
+        {
+            retry.remove();
+            c.set_status(Some("自動再接続を停止しました。設定から再接続できます"));
+        }
+    }
+    if move_fullscreen && let Some(m) = monitor {
+        parent.fullscreen_on_monitor(&m);
+    } else if full != parent.is_fullscreen() {
+        Client::hotkey(this, Hotkey::Fullscreen);
+    }
+    if restart {
+        Client::restart(this);
+    } else {
+        let mut c = this.borrow_mut();
+        c.sync_video();
+        c.sync_edge();
+        c.focus_changed();
+    }
 }

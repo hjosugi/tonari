@@ -259,6 +259,11 @@ impl Receiver {
         Ok(())
     }
 
+    pub fn has_recent_frame(&self) -> bool {
+        let last = self.counters.last_frame_us.load(Ordering::Relaxed);
+        last != 0 && (glib::monotonic_time() as u64).saturating_sub(last) < 250_000
+    }
+
     pub fn enable_repair(&self, enabled: bool) {
         self.counters
             .request_enabled
