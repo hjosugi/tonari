@@ -394,6 +394,11 @@ def inactive_anchor(host, client):
     denied = sp.run([*args, "--position", "left"], env=client.env,
                     capture_output=True, text=True, timeout=10)
     assert denied.returncode > 0 and "window refused" in denied.stderr, denied.stderr
+    # A new explicit choice is checked immediately, even before placement.
+    denied = sp.run([*args, "--relative-to", "2"], env=client.env,
+                    capture_output=True, text=True, timeout=10)
+    assert denied.returncode > 0 and "window refused" in denied.stderr, denied.stderr
+    sp.run([*args, "--relative-to", "1"], env=client.env, check=True, timeout=10)
     assert len(host.monitors()) == 2 and "link closed:" not in log.read_text()
     viewer.terminate()
     assert viewer.wait(timeout=8) == 0

@@ -110,10 +110,14 @@ impl ViewUpdate {
             let name = |s: &str| crate::link::resolve(&c.screens, s);
             let mut known = next.selection.pin(&c.screens).is_ok()
                 && next.selection.0.iter().all(|v| name(&v.source).is_some());
-            if let Some(anchor) = next.active_anchor() {
-                let connector = name(anchor);
-                known &= connector.is_some();
-                next.relative_to = connector;
+            if !mirror && let Some(anchor) = &next.relative_to {
+                // A live update need not reconnect. Pin numbers now, before
+                // settings can be saved or the host can reorder its screens.
+                if let Some(connector) = name(anchor) {
+                    next.relative_to = Some(connector);
+                } else if self.relative_to.is_some() || next.active_anchor().is_some() {
+                    known = false;
+                }
             }
             if !known {
                 return Err(
