@@ -606,6 +606,7 @@ impl Client {
         )));
         let weak = c.weak.clone();
         let hello = Hello {
+            clock: false,
             position: c.opts.position.filter(|_| !c.opts.mirror),
             hide_cursor: c.opts.cursor == CursorMode::Local,
             edge: c.opts.edge && !c.opts.mirror,
@@ -773,7 +774,7 @@ impl Client {
                     c.send(&Msg::Pause);
                 }
             }
-            LinkEvent::RoundTrip(ms) => {
+            LinkEvent::RoundTrip(ms, _) => {
                 let mut c = this.borrow_mut();
                 if c.round_trips.len() == 30 {
                     c.round_trips.pop_front();

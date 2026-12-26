@@ -22,7 +22,8 @@ const DEAD_AFTER: Duration = Duration::from_secs(4);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub enum LinkEvent {
-    RoundTrip(f64),
+    /// Control RTT in milliseconds and optional server minus client time in µs.
+    RoundTrip(f64, Option<i64>),
     /// Video is about to flow to `udp`.
     Ready {
         mirror: bool,
@@ -49,6 +50,7 @@ pub enum LinkEvent {
 }
 
 pub struct Hello {
+    pub clock: bool,
     pub edge: bool,
     pub position: Option<proto::Side>,
     pub hide_cursor: bool,
@@ -120,7 +122,7 @@ struct Inner {
     connect_timeout: Option<glib::SourceId>,
     punch: Option<glib::SourceId>,
     ping_id: u64,
-    pings: Vec<(u64, Instant)>,
+    pings: Vec<(u64, i64)>,
     last_pong: Instant,
     rtt_ms: Option<f64>,
     closed: bool,
@@ -417,6 +419,13 @@ impl Link {
                         return;
                     }
                 }
+                // Calibrate even a one-second probe, after decoder setup so
+                // time spent starting the receiver doesn't bias the first RTT.
+                self.emit(events);
+                if self.inner.borrow().hello.clock {
+                    let _ = self.ping();
+                }
+                return;
             }
             Msg::Layout {
                 side,
@@ -429,15 +438,16 @@ impl Link {
             Msg::ClipboardFocus { active: false } if self.is_ready() => {
                 events.push(LinkEvent::ClipboardUnavailable)
             }
-            Msg::Pong { id } => {
+            Msg::Pong { id, clock_us } => {
                 let mut i = self.inner.borrow_mut();
-                let now = Instant::now();
-                i.last_pong = now;
+                let now = glib::monotonic_time();
+                i.last_pong = Instant::now();
                 if let Some(pos) = i.pings.iter().position(|(p, _)| *p == id) {
                     let (_, sent) = i.pings.remove(pos);
-                    let ms = (now - sent).as_secs_f64() * 1000.;
+                    let ms = (now - sent) as f64 / 1000.;
+                    let offset = clock_us.and_then(|remote| remote.checked_sub(sent.midpoint(now)));
                     i.rtt_ms = Some(ms);
-                    events.push(LinkEvent::RoundTrip(ms));
+                    events.push(LinkEvent::RoundTrip(ms, offset));
                 }
             }
             Msg::Error { msg } => {
@@ -491,12 +501,13 @@ impl Link {
             } else {
                 i.ping_id += 1;
                 let id = i.ping_id;
-                i.pings.push((id, now));
+                i.pings.push((id, glib::monotonic_time()));
                 if i.pings.len() > 16 {
                     i.pings.remove(0);
                 }
                 Some(Msg::Ping {
                     id,
+                    clock: i.hello.clock,
                     rtt_ms: i.rtt_ms.map(|r| r.round() as u32),
                 })
             }

@@ -44,7 +44,8 @@ struct State {
     bytes: u64,
     rtts: Vec<f64>,
     keyframe_requests: u32,
-    latencies: Arc<Mutex<Vec<f64>>>,
+    clock: Arc<Mutex<ClockFrames>>,
+    calibration: Option<(f64, i64)>,
     result: Result<(), String>,
 }
 
@@ -60,10 +61,12 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
         bytes: 0,
         rtts: Vec::new(),
         keyframe_requests: 0,
-        latencies: Arc::new(Mutex::new(Vec::new())),
+        clock: Arc::default(),
+        calibration: None,
         result: Ok(()),
     }));
     let hello = Hello {
+        clock: opts.latency,
         edge: false,
         hide_cursor: false,
         position: None,
@@ -138,7 +141,7 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
             if o.latency
                 && let Ok(r) = &receiver
             {
-                watch_clock(&r.sink, s.latencies.clone());
+                watch_clock(&r.sink, s.clock.clone());
             }
             match receiver.and_then(|r| r.start().map(|()| r)) {
                 Ok(r) => s.receiver = Some(r),
@@ -158,7 +161,16 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
                 });
             }
         }
-        LinkEvent::RoundTrip(ms) => st.borrow_mut().rtts.push(ms),
+        LinkEvent::RoundTrip(ms, offset) => {
+            let mut s = st.borrow_mut();
+            s.rtts.push(ms);
+            // The shortest exchange has the tightest bound on path asymmetry.
+            if let Some(us) = offset
+                && s.calibration.is_none_or(|(best, _)| ms < best)
+            {
+                s.calibration = Some((ms, us));
+            }
+        }
         LinkEvent::Layout(..) | LinkEvent::Clipboard(_) | LinkEvent::ClipboardUnavailable => (),
         LinkEvent::ServerError(msg) => eprintln!("server error: {msg}"),
         LinkEvent::Closed(reason) => {
@@ -243,28 +255,45 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
         s.bytes as f64 * 8.0 / 1e6 / secs,
         s.keyframe_requests
     );
-    let mut lat = s.latencies.lock().unwrap().clone();
-    if !lat.is_empty() {
-        lat.sort_by(f64::total_cmp);
-        let pct = |p: f64| lat[((lat.len() - 1) as f64 * p).round() as usize];
-        println!(
-            "latency (app draws -> frame decoded here): p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms over {} frames",
-            pct(0.5),
-            pct(0.95),
-            lat[lat.len() - 1],
-            lat.len()
-        );
-    } else if opts.latency {
-        println!(
-            "latency: no clock barcode found (is examples/input-logger --clock on the monitor?)"
-        );
+    if let Err(e) = &s.result {
+        anyhow::bail!("{e}");
     }
-    match &s.result {
-        Ok(()) if s.ready_at.is_none() => anyhow::bail!("the server never became ready"),
-        Ok(()) if s.frames == 0 => anyhow::bail!("no video arrived"),
-        Ok(()) => Ok(()),
-        Err(e) => anyhow::bail!("{e}"),
+    anyhow::ensure!(s.ready_at.is_some(), "the server never became ready");
+    anyhow::ensure!(s.frames > 0, "no video arrived");
+    if !opts.latency {
+        return Ok(());
     }
+    let offset = match s.calibration {
+        Some((ms, us)) => {
+            println!(
+                "clock: server minus client {:.3} ms, best rtt {ms:.3} ms",
+                us as f64 / 1000.
+            );
+            us
+        }
+        None => anyhow::bail!("no clock reply: update the server or increase --seconds"),
+    };
+    let clock = s.clock.lock().unwrap();
+    let mut lat = clock.latencies(offset);
+    println!(
+        "clock frames: {} unique, {} missing between reads",
+        clock.samples.len(),
+        clock.missing
+    );
+    anyhow::ensure!(
+        !lat.is_empty(),
+        "no usable clock samples: run the matching examples/input-logger --clock on the monitor"
+    );
+    lat.sort_by(f64::total_cmp);
+    let pct = |p: f64| lat[((lat.len() - 1) as f64 * p).round() as usize];
+    println!(
+        "latency (app draws -> frame decoded here): p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms over {} frames",
+        pct(0.5),
+        pct(0.95),
+        lat[lat.len() - 1],
+        lat.len()
+    );
+    Ok(())
 }
 
 /// Move around, click, type "tonari" and press Enter.
@@ -298,13 +327,44 @@ fn send_input_test(link: &Link, w: u32, h: u32) {
     println!("sent the input test sequence");
 }
 
-/// Decode the barcode in every new frame and record how old it is.
-fn watch_clock(sink: &gst::Element, out: Arc<Mutex<Vec<f64>>>) {
-    let last = Mutex::new(None::<u32>);
+#[derive(Default)]
+struct ClockFrames {
+    last: Option<u32>,
+    missing: u64,
+    samples: Vec<(i64, u32)>,
+}
+
+impl ClockFrames {
+    fn record(&mut self, now_us: i64, (stamp, seq): (u32, u32)) {
+        if let Some(prev) = self.last {
+            let step = seq.wrapping_sub(prev) as i32;
+            if step <= 0 {
+                return; // keepalive or an older frame
+            }
+            self.missing += (step - 1) as u64;
+        }
+        self.last = Some(seq);
+        self.samples.push((now_us, stamp));
+    }
+
+    // Apply the same calibration even to frames decoded before the first reply.
+    fn latencies(&self, offset_us: i64) -> Vec<f64> {
+        self.samples
+            .iter()
+            .filter_map(|&(us, stamp)| {
+                let now = us.checked_add(offset_us)? / 1000;
+                let age = (now as u32).wrapping_sub(stamp) as i32;
+                (age.unsigned_abs() < 10_000).then_some(f64::from(age))
+            })
+            .collect()
+    }
+}
+
+fn watch_clock(sink: &gst::Element, out: Arc<Mutex<ClockFrames>>) {
     sink.connect("new-sample", false, move |values| {
         let sink = values[0].get::<gst::Element>().ok()?;
         let sample = sink.emit_by_name::<Option<gst::Sample>>("pull-sample", &[])?;
-        let now_ms = (glib::monotonic_time() / 1000) as u32;
+        let now_us = glib::monotonic_time();
         if let (Some(caps), Some(buf)) = (sample.caps(), sample.buffer())
             && let Ok(info) = gst_video::VideoInfo::from_caps(caps)
             && let Ok(map) = buf.map_readable()
@@ -315,38 +375,31 @@ fn watch_clock(sink: &gst::Element, out: Arc<Mutex<Vec<f64>>>) {
                 info.height() as usize,
             )
         {
-            let mut last = last.lock().unwrap();
-            // Keepalive resends of an old frame would look ever older.
-            if *last != Some(stamp) {
-                *last = Some(stamp);
-                let age = now_ms.wrapping_sub(stamp);
-                if age < 10_000 {
-                    out.lock().unwrap().push(f64::from(age));
-                }
-            }
+            out.lock().unwrap().record(now_us, stamp);
         }
         Some(gst::FlowReturn::Ok.to_value())
     });
 }
 
-/// 32 square blocks along the top edge, most significant bit first, each
-/// width/40 pixels wide; the rest of the band is mid grey.
-fn read_clock(y: &[u8], width: usize, stride: usize, height: usize) -> Option<u32> {
-    let block = width / 40;
-    if block < 4 || height < block {
+/// Sample the centres of the three rows painted by input-logger.
+fn read_clock(y: &[u8], width: usize, stride: usize, height: usize) -> Option<(u32, u32)> {
+    if width < 160 || height < 3 * width / 40 {
         return None;
     }
-    let row = block / 2;
-    let mut v = 0u32;
-    for bit in 0..32 {
-        let x = bit * block + block / 2;
-        let luma = *y.get(row * stride + x)?;
-        if (80..176).contains(&luma) {
-            return None; // grey: not our pattern
+    let mut words = [0u32; 3];
+    for (row, word) in words.iter_mut().enumerate() {
+        let line = (2 * row + 1) * width / 80;
+        for bit in 0..32 {
+            let x = (2 * bit + 1) * width / 80;
+            let luma = *y.get(line * stride + x)?;
+            if (80..176).contains(&luma) {
+                return None;
+            }
+            *word = *word << 1 | u32::from(luma >= 128);
         }
-        v = v << 1 | u32::from(luma >= 128);
     }
-    Some(v)
+    let [ms, seq, check] = words;
+    (check == ms ^ seq ^ 0xa55a_f00f).then_some((ms, seq))
 }
 
 fn save_snapshot(sink: &gst::Element, path: &std::path::Path) -> anyhow::Result<()> {
@@ -374,15 +427,33 @@ mod tests {
         let block = w / 40;
         let mut y = vec![128u8; w * h];
         let value: u32 = 0xA5C3_0F01;
-        for bit in 0..32 {
-            let on = value >> (31 - bit) & 1 == 1;
-            for row in 0..block {
-                for x in bit * block..(bit + 1) * block {
-                    y[row * w + x] = if on { 235 } else { 16 };
+        for (i, word) in [value, 42, value ^ 42 ^ 0xa55a_f00f]
+            .into_iter()
+            .enumerate()
+        {
+            for bit in 0..32 {
+                let on = word >> (31 - bit) & 1 == 1;
+                for row in i * block..(i + 1) * block {
+                    for x in bit * block..(bit + 1) * block {
+                        y[row * w + x] = if on { 235 } else { 16 };
+                    }
                 }
             }
         }
-        assert_eq!(read_clock(&y, w, w, h), Some(value));
+        assert_eq!(read_clock(&y, w, w, h), Some((value, 42)));
+        y[block / 2 * w + block / 2] ^= 255;
+        assert_eq!(read_clock(&y, w, w, h), None);
         assert_eq!(read_clock(&vec![128u8; w * h], w, w, h), None);
+    }
+
+    #[test]
+    fn clock_offset_wrap_duplicates_and_skipped_draws() {
+        let mut frames = super::ClockFrames::default();
+        frames.record(1_003_000, (u32::MAX - 6, u32::MAX));
+        frames.record(1_004_000, (u32::MAX - 6, u32::MAX));
+        frames.record(1_031_000, (16, 1));
+        assert_eq!(frames.missing, 1);
+        assert_eq!(frames.latencies(-1_000_000), [10., 15.]);
+        assert!(frames.latencies(10_000_000).is_empty());
     }
 }

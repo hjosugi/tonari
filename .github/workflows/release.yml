@@ -29,7 +29,7 @@ jobs:
             libssl-dev libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo test --release --locked
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked --bins --example input-logger
       - name: Test the native installer and package the binary
         env:
           ARCH: ${{ matrix.arch }}
@@ -37,8 +37,11 @@ jobs:
           test "$(uname -m)" = "$ARCH"
           test "v$(target/release/tonari --version | cut -d' ' -f2)" = "$GITHUB_REF_NAME"
           scripts/test-install.sh target/release/tonari
-          mkdir dist
+          mkdir -p dist/examples dist/scripts
           cp target/release/tonari install.sh update.sh uninstall.sh pair.sh README.md README.ja.md LICENSE dist/
+          cp target/release/examples/input-logger dist/examples/
+          cp scripts/measure-server.sh dist/scripts/
+          test -x dist/examples/input-logger && test -x dist/scripts/measure-server.sh
           guide=tonari-display-guide.html
           python3 docs/display-guide/export.py > "dist/$guide"
           # The same offline guide ships with both builds. Upload one standalone copy.

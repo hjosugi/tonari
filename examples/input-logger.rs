@@ -4,8 +4,8 @@
 //!     cargo run --example input-logger -- /tmp/input.log [--clock] [--output=Meta-1]
 //!
 //! With --clock it also redraws every frame and paints the current
-//! CLOCK_MONOTONIC time in milliseconds as a 32-bit barcode along the top
-//! edge, which `tonari probe --latency` reads back from the decoded video.
+//! monotonic milliseconds, draw number and check word in three rows of
+//! 32 blocks, which `tonari probe --latency` reads from the decoded video.
 
 use std::io::Write;
 
@@ -36,17 +36,22 @@ fn main() -> glib::ExitCode {
             .build();
         if clock {
             let area = gtk4::DrawingArea::new();
-            area.set_draw_func(|_, cr, w, _h| {
+            let count = std::cell::Cell::new(0u32);
+            area.set_draw_func(move |_, cr, w, _h| {
                 cr.set_source_rgb(0.5, 0.5, 0.5);
                 let _ = cr.paint();
                 let ms = (glib::monotonic_time() / 1000) as u32;
+                let seq = count.get();
+                count.set(seq.wrapping_add(1));
                 let block = f64::from(w) / 40.0;
-                for bit in 0..32 {
-                    let on = ms >> (31 - bit) & 1 == 1;
-                    let v = if on { 1.0 } else { 0.0 };
-                    cr.set_source_rgb(v, v, v);
-                    cr.rectangle(f64::from(bit) * block, 0.0, block, block);
-                    let _ = cr.fill();
+                for (row, word) in [ms, seq, ms ^ seq ^ 0xa55a_f00f].into_iter().enumerate() {
+                    for bit in 0..32 {
+                        let on = word >> (31 - bit) & 1 == 1;
+                        let v = if on { 1.0 } else { 0.0 };
+                        cr.set_source_rgb(v, v, v);
+                        cr.rectangle(f64::from(bit) * block, row as f64 * block, block, block);
+                        let _ = cr.fill();
+                    }
                 }
             });
             area.add_tick_callback(|w, _| {

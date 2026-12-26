@@ -1182,9 +1182,16 @@ impl Server {
                     Err(e) => self.fail_conn(id, &e.to_string()),
                 }
             }
-            Msg::Ping { id: ping, rtt_ms } => {
+            Msg::Ping {
+                id: ping,
+                rtt_ms,
+                clock,
+            } => {
                 if let Some(conn) = self.conns.get_mut(&id) {
-                    conn.send(&Msg::Pong { id: ping });
+                    conn.send(&Msg::Pong {
+                        id: ping,
+                        clock_us: clock.then(glib::monotonic_time),
+                    });
                 }
                 if self.opts.adaptive_bitrate
                     && let Some(d) = self.display_of(id).filter(|d| d.video_open)

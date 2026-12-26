@@ -104,6 +104,8 @@ pub enum Msg {
     #[serde(rename = "ping")]
     Ping {
         id: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clock: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rtt_ms: Option<u32>,
     },
@@ -152,7 +154,11 @@ pub enum Msg {
     #[serde(rename = "clip")]
     Clipboard { chunk: crate::clipboard::Chunk },
     #[serde(rename = "pong")]
-    Pong { id: u64 },
+    Pong {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clock_us: Option<i64>,
+    },
     #[serde(rename = "error")]
     Error { msg: String },
 }
@@ -433,7 +439,15 @@ mod tests {
                 .unwrap(),
             vec![Msg::Ping {
                 id: 3,
+                clock: false,
                 rtt_ms: None
+            }]
+        );
+        assert_eq!(
+            r.feed(b"{\"t\":\"pong\",\"id\":3}\n").unwrap(),
+            vec![Msg::Pong {
+                id: 3,
+                clock_us: None
             }]
         );
         assert!(r.feed(b"[1,2]\n").is_err());

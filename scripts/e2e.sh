@@ -6,6 +6,7 @@
 #
 #   TONARI_E2E_SIZE=1920x1080 TONARI_E2E_REFRESH=90 TONARI_E2E_BITRATE=10000 scripts/e2e.sh
 #   TONARI_E2E_MIRROR=1 scripts/e2e.sh   # share an existing 1080p output at 720p
+#   TONARI_E2E_CLOCK_SKEW=1 scripts/e2e.sh  # client uptime two days ahead (Linux time namespace)
 #   TONARI_E2E_SLEEP=1 scripts/e2e.sh    # require a working logind sleep inhibitor
 #   TONARI_E2E_SLEEP=0 scripts/e2e.sh    # verify the server opt-out
 #   TONARI_E2E_SLEEP=fail scripts/e2e.sh # simulate an unavailable system bus
@@ -121,7 +122,11 @@ sleep 1
 if [[ -n ${TONARI_E2E_DROP_EVERY:-} ]]; then
     client_args+=(--drop-every "$TONARI_E2E_DROP_EVERY")
 fi
-"$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --seconds "${TONARI_E2E_SECONDS:-5}" --latency | tee "$WORK/latency.txt"
+clock_env=()
+if [[ ${TONARI_E2E_CLOCK_SKEW:-0} == 1 ]]; then
+    clock_env=(unshare --user --map-current-user --time --monotonic 172800 --fork)
+fi
+"${clock_env[@]}" "$TONARI" probe 127.0.0.1 "${client_args[@]}" --port "$PORT" --seconds "${TONARI_E2E_SECONDS:-5}" --latency | tee "$WORK/latency.txt"
 sleep 0.5
 
 echo "== input seen by the window"
@@ -134,6 +139,16 @@ done
 grep -q "scroll" "$WORK/input.log" || { echo "FAIL: no scroll"; fail=1; }
 [ -s "$WORK/frame.png" ] || { echo "FAIL: no frame saved"; fail=1; }
 if ! grep -q "^latency (" "$WORK/latency.txt"; then echo "FAIL: no latency samples"; fail=1; fi
+grep -q '^clock: server minus client ' "$WORK/latency.txt" || { echo "FAIL: no clock sync"; fail=1; }
+grep -Eq '^clock frames: [1-9][0-9]* unique,' "$WORK/latency.txt" || { echo "FAIL: no draw numbers"; fail=1; }
+if ((${#clock_env[@]})); then
+    # Allow half the measured round trip and rounding of printed times.
+    awk '/^clock: server minus client / {
+        delta = $5 + 172800000
+        bound = $9 / 2 + 0.002
+        ok = delta >= -bound && delta <= bound
+    } END {exit !ok}' "$WORK/latency.txt" || { echo "FAIL: client clock offset"; fail=1; }
+fi
 if [[ ${TONARI_E2E_FEC:-0} == 1 ]]; then
     grep -qx "video FEC: on" "$WORK/latency.txt" || { echo "FAIL: no FEC negotiation"; fail=1; }
     if [[ -n ${TONARI_E2E_DROP_EVERY:-} ]]; then

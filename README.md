@@ -82,6 +82,33 @@ add the one-way network delay, and on the client up to one display refresh.
 On Wi-Fi the network dominates: a busy 5 GHz link easily adds 3–30 ms with
 spikes. A cable (even USB Ethernet adapters) is the single biggest improvement.
 
+### Measuring an extended display across two computers
+
+Unpack the matching Linux release archives (0.7.0 or later) on both paired
+computers. Run these commands from the extracted directories. The server
+needs Mutter and a VA-API encoder. Both TCP and UDP must reach port 7391.
+
+```sh
+# Server, in a separate headless Mutter session
+./scripts/measure-server.sh "$(tailscale ip -4)" 7391 ./tonari
+
+# Client, within two minutes. Replace e14 with the paired Tailscale name.
+./tonari probe e14 --port 7391 --size 1280x720 --refresh 90 --seconds 60 --latency
+```
+
+The helper uses the server's existing pairing and exits after one probe.
+It paints a clock and draw number on a private virtual display. The probe
+estimates the difference between monotonic clocks at the midpoint of the
+shortest control round trip. Path asymmetry can shift the result by up to
+half that RTT, plus clock drift and millisecond rounding. Use matching
+builds for the server, clock and probe. Older servers still support a
+regular probe without `--latency`.
+
+Compare p50 and p95 with the control RTT, keyframe requests per minute
+and packet recovery. Missing draw numbers count gaps between readable
+frames, including skipped captures and unreadable barcodes. Repeated frames
+count once. The measurement ends at decode and excludes display scanout.
+
 ## Requirements
 
 | | server (gains a monitor) | client (lends its screen) |
