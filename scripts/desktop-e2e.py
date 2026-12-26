@@ -195,6 +195,9 @@ def edge_switching():
     windows = [logger(name, path) for name, path in zip([a, b], logs)]
     time.sleep(1)
     client.click(819, 333)
+    # GNOME enables Share after the switch animation. On a busy headless
+    # compositor the next click can otherwise land on the disabled button.
+    time.sleep(1)
     client.click(845, 232)
     wait_for(lambda: "screen edge enabled" in log.read_text())
 
