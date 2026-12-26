@@ -49,6 +49,11 @@ if [[ -n ${TONARI_E2E_BITRATE:-} ]]; then
 fi
 if [[ ${TONARI_E2E_FEC:-0} == 1 ]]; then
     server_args+=(--fec)
+    # With VBR the clock often fits in a single RTP packet, for which the
+    # encoder skips parity. Exercise multi-packet frames in the FEC loss test.
+    if [[ -n ${TONARI_E2E_DROP_EVERY:-} ]]; then
+        server_args+=(--rate-control cbr)
+    fi
 fi
 if [[ ${TONARI_E2E_SLEEP:-} == 0 ]]; then
     server_args+=(--allow-sleep)
