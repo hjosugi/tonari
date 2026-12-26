@@ -46,7 +46,7 @@ An idle desktop sends fewer frames.
 
 ### Mirror just screens 1 and 5
 
-Use a build with multi-display support on both PCs. On the server, set
+Use 0.8.0 or later on both PCs. On the server, set
 `allow_displays = true` alongside `allow_mirror = true` in `[server]` and
 restart the service. This gives **every paired client** access to the other
 active displays. Choosing fewer displays on the viewer leaves the host permissions unchanged.

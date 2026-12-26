@@ -149,6 +149,6 @@ for(const [version,date,title,detail] of releases){
   item.innerHTML = '<summary><span>2026年'+date+'</span><b>v'+version+'</b><strong>'+title+
     '</strong><svg class="icon" aria-hidden="true"><use href="#down"/></svg></summary>'+
     '<div><p>'+detail+'</p><a href="'+source+'/releases/tag/v'+version+'" target="_blank" rel="noopener noreferrer">リリースノートを開く <svg class="icon" aria-hidden="true"><use href="#go"/></svg></a></div>';
-  item.open = version==='0.6.0';
+  item.open = version===releases.at(-1)[0];
   $('#timeline').append(item);
 }
