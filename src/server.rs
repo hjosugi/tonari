@@ -25,7 +25,7 @@ use crate::audit::{Audit, Event, Session};
 use crate::crypto::{Control, Opener, Sealer};
 use crate::inputmap::PressedSet;
 use crate::media::{self, Codec, SenderSettings};
-use crate::mutter::{Capture, Monitor, Primary};
+use crate::mutter::{Capture, Monitor, Output, Snapshot};
 use crate::net::{self, Outbox};
 use crate::proto::{self, LineReader, Msg, Network};
 
@@ -37,6 +37,7 @@ pub struct ServeOptions {
     pub keep_awake: bool,
     pub mirror: bool,
     pub allow_mirror: bool,
+    pub allow_displays: bool,
     pub allow_position: bool,
     pub clipboard: bool,
     pub audit: Audit,
@@ -120,10 +121,11 @@ enum Activity {
 }
 
 struct Display {
+    monitor: Option<String>,
+    source: Option<proto::Screen>,
+    // Reuse compares the request even when the position was occupied.
+    placed: Option<proto::Side>,
     mirror: bool,
-    /// The placement the viewer asked for, which may not have been possible.
-    /// Reuse compares requests: a refused placement must not recreate the
-    /// monitor on every reconnect.
     position: Option<proto::Side>,
     embed_cursor: bool,
     keys: PressedSet,
@@ -342,7 +344,7 @@ impl Server {
                     let clients: Vec<_> = s
                         .conns
                         .iter()
-                        .filter(|(_, c)| c.sent_ready && c.edge)
+                        .filter(|(_, c)| c.sent_ready)
                         .map(|(&id, _)| id)
                         .collect();
                     for id in clients {
@@ -470,6 +472,12 @@ impl Server {
                 nonce: conn.nonce.clone(),
                 udp: self.opts.port,
                 allow_mirror: self.opts.mirror || self.opts.allow_mirror,
+                screens: (self.opts.allow_mirror || self.opts.mirror || self.opts.allow_position)
+                    .then(|| {
+                        Snapshot::current(&self.bus)
+                            .map(|s| s.screens(self.opts.allow_displays))
+                            .unwrap_or_default()
+                    }),
             });
         }
         if conn.client_id.is_some() && !data.is_empty() {
@@ -691,7 +699,8 @@ impl Server {
         &mut self,
         id: u64,
         video: Sealer,
-        primary: Option<Primary>,
+        primary: Option<Output>,
+        monitor: Option<String>,
         embed_cursor: bool,
         position: Option<proto::Side>,
     ) {
@@ -731,7 +740,8 @@ impl Server {
                 && !d.mirror
                 && d.embed_cursor == embed_cursor
                 && d.position == position
-                && d.vm.as_ref().and_then(Monitor::physical).is_some() == edge
+                && d.monitor == monitor
+                && d.vm.as_ref().is_some_and(Monitor::has_targets) == edge
                 && (d.width, d.height) == (w, h)
                 && (d.refresh - hz).abs() < 0.5
             {
@@ -763,15 +773,11 @@ impl Server {
         let generation = self.next();
         let (w1, w2) = (self.weak.clone(), self.weak.clone());
         let (k1, k2) = (cid.clone(), cid.clone());
-        let physical = if edge {
-            Primary::current(&self.bus).ok()
-        } else {
-            None
-        };
+        let before = (edge || position.is_some())
+            .then(|| Snapshot::current(&self.bus).ok())
+            .flatten();
         let capture = if let Some(p) = &primary {
             Capture::Mirror(p)
-        } else if let Some(p) = &physical {
-            Capture::Extended(p)
         } else {
             Capture::Virtual
         };
@@ -779,7 +785,6 @@ impl Server {
             &self.bus,
             (w, h, hz),
             embed_cursor,
-            position,
             capture,
             move |node| {
                 let w = w1.clone();
@@ -806,7 +811,19 @@ impl Server {
             },
         );
         match vm {
-            Ok(vm) => {
+            Ok(mut vm) => {
+                let placed = before.and_then(|original| {
+                    match vm.identify(&original, position, monitor.as_deref()) {
+                        Ok(()) => position,
+                        Err(e) => {
+                            log::warn!("keeping GNOME's monitor layout: {e}");
+                            None
+                        }
+                    }
+                });
+                if edge && let Ok(state) = Snapshot::current(&self.bus) {
+                    vm.refresh_targets(&state, self.opts.allow_displays);
+                }
                 let event = if primary.is_some() {
                     Event::MirrorStart
                 } else {
@@ -816,7 +833,10 @@ impl Server {
                 self.displays.insert(
                     cid,
                     Display {
+                        monitor,
                         mirror: primary.is_some(),
+                        source: primary.map(|o| o.screen),
+                        placed,
                         position,
                         embed_cursor,
                         keys: PressedSet::default(),
@@ -1006,7 +1026,8 @@ impl Server {
         }
         conn.sent_ready = true;
         conn.send(&Msg::Ready {
-            position: d.vm.as_ref().and_then(Monitor::placed),
+            position: d.placed,
+            monitor: d.monitor.clone(),
             max_kbps: if self.opts.adaptive_bitrate
                 && d.enc.as_ref().is_some_and(|e| {
                     e.find_property("bitrate")
@@ -1019,7 +1040,7 @@ impl Server {
             repair: conn.repair,
             fec: conn.fec,
             cursor: d.embed_cursor,
-            input_only: d.mirror || d.vm.as_ref().and_then(Monitor::physical).is_some(),
+            input_only: d.mirror || d.vm.as_ref().is_some_and(Monitor::has_targets),
             clipboard: self.opts.clipboard,
             codec: self.opts.codec.name.to_string(),
             mirror: d.mirror,
@@ -1062,19 +1083,46 @@ impl Server {
     }
 
     fn send_layout(&mut self, id: u64) {
-        let Some(d) = self.display_of(id) else {
+        let Ok(state) = Snapshot::current(&self.bus) else {
             return;
         };
-        let Some(vm) = d.vm.as_ref() else {
+        let multi = self.opts.allow_displays;
+        let screens = state.screens(multi);
+        let Some(conn) = self.conns.get_mut(&id) else {
             return;
         };
-        let Some(p) = vm.physical() else {
+        if self.opts.allow_mirror || self.opts.mirror || self.opts.allow_position {
+            conn.send(&Msg::Screens {
+                screens: screens.clone(),
+            });
+        }
+        let edge = conn.edge;
+        let Some(d) = self.display_of(id) else { return };
+        if let Some(source) = &d.source {
+            if !screens.iter().any(|s| {
+                s.connector == source.connector
+                    && (s.width, s.height) == (source.width, source.height)
+                    && (d.monitor.is_some() || s.primary)
+            }) {
+                self.fail_conn(id, "mirror source changed");
+            }
+            return;
+        }
+        let Some(vm) = d.vm.as_mut().filter(|_| edge) else {
             return;
         };
+        vm.refresh_targets(&state, multi);
+        let desktop = vm.layout(&state);
+        // Older viewers only know how to inject on the primary.
+        let primary = vm.primary();
+        let side = desktop
+            .as_ref()
+            .and_then(|desk| primary?.area.adjacent_to(desk.view));
         let layout = Msg::Layout {
-            side: vm.layout(d.width, d.height),
-            width: p.width,
-            height: p.height,
+            side,
+            width: primary.map_or(0, |p| p.width),
+            height: primary.map_or(0, |p| p.height),
+            desktop,
         };
         if let Some(conn) = self.conns.get_mut(&id) {
             conn.send(&layout);
@@ -1098,6 +1146,7 @@ impl Server {
                 id: client_id,
                 hide_cursor,
                 position,
+                monitor,
                 repair,
                 fec,
                 mirror,
@@ -1131,17 +1180,29 @@ impl Server {
                             self.fail_conn(id, "mirror requests are disabled");
                             return;
                         }
-                        let primary = if self.opts.mirror || mirror {
-                            match Primary::current(&self.bus) {
+                        let mirroring = self.opts.mirror || mirror;
+                        if monitor.is_some()
+                            && (!mirroring && !self.opts.allow_position && !self.opts.allow_mirror
+                                || !mirror && mirroring)
+                        {
+                            self.fail_conn(id, "monitor selection not allowed");
+                            return;
+                        }
+                        let selected = if mirroring || monitor.is_some() {
+                            match Snapshot::current(&self.bus).and_then(|s| {
+                                s.select(monitor.as_deref(), self.opts.allow_displays)
+                                    .cloned()
+                            }) {
                                 Ok(p) => Some(p),
                                 Err(e) => {
-                                    self.fail_conn(id, &format!("mirror: {e}"));
+                                    self.fail_conn(id, &format!("display: {e}"));
                                     return;
                                 }
                             }
                         } else {
                             None
                         };
+                        let primary = selected.filter(|_| mirroring);
                         let mode = primary.as_ref().map_or(mode, |p| p.fit(mode.0, mode.1));
                         // A different trusted device cannot claim this display by copying the id.
                         let cid = format!("{pin}/{client_id}");
@@ -1172,7 +1233,7 @@ impl Server {
                         conn.mode = Some(mode);
                         let position =
                             position.filter(|_| self.opts.allow_position && primary.is_none());
-                        self.ensure_display(id, video, primary, !hide_cursor, position);
+                        self.ensure_display(id, video, primary, monitor, !hide_cursor, position);
                     }
                     Err(e) => self.fail_conn(id, &e.to_string()),
                 }
@@ -1241,7 +1302,7 @@ impl Server {
             Msg::InputOnly => {
                 self.clipboard_focus(id, false);
                 if let Some(d) = self.display_of(id)
-                    && (d.mirror || d.vm.as_ref().and_then(Monitor::physical).is_some())
+                    && (d.mirror || d.vm.as_ref().is_some_and(Monitor::has_targets))
                 {
                     d.set_activity(Activity::InputOnly);
                 }
@@ -1263,8 +1324,11 @@ impl Server {
                     return;
                 };
                 match input {
-                    Msg::PrimaryMotion { x, y } if vm.physical().is_some() => {
-                        vm.primary_motion(x, y)
+                    Msg::PrimaryMotion { x, y } if vm.primary().is_some() => {
+                        vm.physical_motion(None, x, y)
+                    }
+                    Msg::ScreenMotion { monitor, x, y } if vm.has_targets() => {
+                        vm.physical_motion(Some(&monitor), x, y)
                     }
                     Msg::Motion { x, y }
                         if (0.0..f64::from(d.width)).contains(&x)

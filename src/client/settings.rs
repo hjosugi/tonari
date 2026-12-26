@@ -1,5 +1,9 @@
 //! Local window chrome lives outside the video input controller.
-use super::{Client, CursorMode, Shared, local_mode};
+use super::{
+    Client, CursorMode, Shared,
+    displays::{Mirror, Selection},
+    local_mode,
+};
 use crate::{config, inputmap::Hotkey, proto};
 use gtk4::{gdk, gio, glib, prelude::*};
 
@@ -64,8 +68,10 @@ fn save(opts: &super::ConnectOptions) -> anyhow::Result<()> {
         .refresh
         .map_or_else(|| "auto".into(), |hz| hz.to_string());
     let text = format!(
-        "[client]\nsize = {size}\nrefresh = {refresh}\nmonitor = {}\nposition = {}\nmirror = {}\nedge_switch = {}\nedge_position = {}\nprotect_corners = {}\nview_only = {}\nwindowed = {}\ngrab_shortcuts = {}\ncursor = {}\nlocal_cursor = {}\nclipboard = {}\nreconnect = {}\nstats = {}\nrepair = {}\nadaptive_bitrate = {}\nmax_bitrate = {}\n",
+        "[client]\nsize = {size}\nrefresh = {refresh}\nmonitor = {}\nmirror_monitors = {}\nrelative_to = {}\nposition = {}\nmirror = {}\nedge_switch = {}\nedge_position = {}\nprotect_corners = {}\nview_only = {}\nwindowed = {}\ngrab_shortcuts = {}\ncursor = {}\nlocal_cursor = {}\nclipboard = {}\nreconnect = {}\nstats = {}\nrepair = {}\nadaptive_bitrate = {}\nmax_bitrate = {}\n",
         opts.monitor,
+        opts.selection.config(),
+        opts.relative_to.as_deref().unwrap_or("primary"),
         opts.position.map_or("auto", |s| s.name()),
         opts.mirror,
         opts.edge,
@@ -96,6 +102,8 @@ fn save(opts: &super::ConnectOptions) -> anyhow::Result<()> {
 
 pub(super) fn show(this: &Shared) {
     this.borrow_mut().leave_video();
+    let owner = Client::owner(this);
+    let this = &owner;
     let c = this.borrow();
     let parent = c.window.clone();
     let opts = c.opts.clone();
@@ -172,7 +180,106 @@ pub(super) fn show(this: &Shared) {
     }
     let reconnect = check("接続が切れたら自動で再接続", opts.reconnect);
     heading("画面");
-    let mirror = check("接続先のメイン画面をミラー共有", opts.mirror);
+    let mirror = check("ミラーのみ（拡張画面を追加しない）", opts.mirror);
+    let monitors = WidgetExt::display(&parent).monitors();
+    let names = gtk4::StringList::new(&[]);
+    let destinations = gtk4::StringList::new(&["指定なし"]);
+    for monitor in monitors.iter::<gdk::Monitor>().flatten() {
+        let name = monitor
+            .connector()
+            .or_else(|| monitor.model())
+            .unwrap_or_default();
+        let title = format!(
+            "{}  {} × {}",
+            name,
+            monitor.geometry().width(),
+            monitor.geometry().height()
+        );
+        names.append(&title);
+        destinations.append(&title);
+    }
+    let snapshot = c.screens.clone();
+    let mut selected = Vec::new();
+    let mut anchors = vec!["メイン画面".to_string()];
+    let mut ids = Vec::new();
+    if !snapshot.is_empty() || !opts.selection.0.is_empty() {
+        label("ミラーする画面と手元の表示先", "");
+        label(
+            "複数選べます。表示先の指定がない場合、最初の映像は手元の既定の画面、残りは別ウィンドウに表示します。拡張を使う場合は拡張画面が最初です。",
+            "tonari-hint",
+        );
+        for (i, screen) in snapshot.iter().enumerate() {
+            let title = format!(
+                "{}  {}  {} × {}{}",
+                i + 1,
+                screen.connector,
+                screen.width,
+                screen.height,
+                if screen.primary {
+                    "（メイン）"
+                } else {
+                    ""
+                }
+            );
+            anchors.push(title.clone());
+            ids.push(screen.connector.clone());
+            let initial = opts
+                .selection
+                .0
+                .iter()
+                .find(|v| v.source == screen.connector);
+            let on = check(&title, initial.is_some());
+            let destination =
+                gtk4::DropDown::new(Some(destinations.clone()), None::<gtk4::Expression>);
+            destination.set_selected(
+                initial
+                    .and_then(|v| v.local)
+                    .filter(|&m| m < monitors.n_items())
+                    .map_or(0, |m| m + 1),
+            );
+            destination.update_property(&[gtk4::accessible::Property::Label(&format!(
+                "{title} の表示先"
+            ))]);
+            on.bind_property("active", &destination, "visible")
+                .sync_create()
+                .build();
+            list.append(&destination);
+            selected.push((screen.connector.clone(), on, destination));
+        }
+        for view in &opts.selection.0 {
+            if !ids.contains(&view.source) {
+                let on = check(&format!("{}（未接続）", view.source), true);
+                let destination =
+                    gtk4::DropDown::new(Some(destinations.clone()), None::<gtk4::Expression>);
+                destination.set_selected(view.local.map_or(0, |m| m.saturating_add(1)));
+                selected.push((view.source.clone(), on, destination));
+            }
+        }
+    }
+    label(
+        "ミラーのみで選択がない場合はメイン画面を共有します。他の画面には接続先の allow_displays が必要です。",
+        "tonari-hint",
+    );
+    if let Some(anchor) = &opts.relative_to
+        && !ids.contains(anchor)
+    {
+        ids.push(anchor.clone());
+        anchors.push(format!("{anchor}（未接続）"));
+    }
+    let anchor =
+        gtk4::DropDown::from_strings(&anchors.iter().map(String::as_str).collect::<Vec<_>>());
+    anchor.set_selected(
+        ids.iter()
+            .position(|s| Some(s) == opts.relative_to.as_ref())
+            .map_or(0, |i| i as u32 + 1),
+    );
+    mirror
+        .bind_property("active", &anchor, "sensitive")
+        .invert_boolean()
+        .sync_create()
+        .build();
+    label("拡張の基準にする接続先の画面", "").set_mnemonic_widget(Some(&anchor));
+    list.append(&anchor);
     let sides = [
         None,
         Some(proto::Side::Left),
@@ -182,10 +289,10 @@ pub(super) fn show(this: &Shared) {
     ];
     let position = gtk4::DropDown::from_strings(&[
         "接続先の設定に従う",
-        "メイン画面の左",
-        "メイン画面の右",
-        "メイン画面の上",
-        "メイン画面の下",
+        "基準画面の左",
+        "基準画面の右",
+        "基準画面の上",
+        "基準画面の下",
     ]);
     position.set_selected(sides.iter().position(|s| *s == opts.position).unwrap() as u32);
     mirror
@@ -196,26 +303,12 @@ pub(super) fn show(this: &Shared) {
     label("追加画面の位置", "").set_mnemonic_widget(Some(&position));
     list.append(&position);
     label(
-        "配置の指定には接続先の allow_position が必要です。追加前に有効な画面が 1 枚のときに適用します。",
+        "配置の指定には接続先の allow_position が必要です。他の画面と重なる場合は元の配置を保ちます。",
         "tonari-hint",
     );
-    let monitors = WidgetExt::display(&parent).monitors();
-    let names = gtk4::StringList::new(&[]);
-    for monitor in monitors.iter::<gdk::Monitor>().flatten() {
-        let name = monitor
-            .connector()
-            .or_else(|| monitor.model())
-            .unwrap_or_default();
-        names.append(&format!(
-            "{}  {} × {}",
-            name,
-            monitor.geometry().width(),
-            monitor.geometry().height()
-        ));
-    }
     let display = gtk4::DropDown::new(Some(names), None::<gtk4::Expression>);
     display.set_selected(opts.monitor.min(monitors.n_items().saturating_sub(1)));
-    label("手元の画面（全画面表示と自動設定に使用）", "").set_mnemonic_widget(Some(&display));
+    label("手元の既定の画面（全画面表示と自動設定）", "").set_mnemonic_widget(Some(&display));
     list.append(&display);
     label("解像度", "");
     let sizes = [
@@ -339,10 +432,15 @@ pub(super) fn show(this: &Shared) {
     list.append(&side);
     let corners = check("画面の隅では切り替えない", opts.protect_corners);
     let status = if c.edge_ready {
-        "有効です。反対の端か Ctrl+Alt+Shift+D で戻ります。"
+        "有効です。手元に続く端か Ctrl+Alt+Shift+D で戻ります。"
     } else if connected && opts.edge && c.layout.is_none() {
         "接続先の更新と allow_mirror の許可が必要です。"
-    } else if opts.edge && opts.side.is_none() && c.layout.is_some_and(|t| t.side.is_none()) {
+    } else if opts.edge
+        && opts.side.is_none()
+        && c.layout
+            .as_ref()
+            .is_some_and(|t| t.routes(None, None).is_empty())
+    {
         "配置を判定できません。接続先の位置を選んでください。"
     } else {
         "ミラー時は位置を指定してください。切り替えには GNOME の入力共有許可が必要です。"
@@ -422,6 +520,35 @@ pub(super) fn show(this: &Shared) {
                 _ => return fail("幅と高さは 64〜8192 の偶数で指定してください。"),
             }
         };
+        if this.borrow().screens != snapshot {
+            return fail("画面構成が変わりました。設定を開き直してください。");
+        }
+        next.relative_to = anchor
+            .selected()
+            .checked_sub(1)
+            .and_then(|i| ids.get(i as usize).cloned());
+        let mut views: Vec<_> = selected
+            .iter()
+            .filter(|(_, on, _)| on.is_active())
+            .map(|(source, _, dest)| Mirror {
+                source: source.clone(),
+                local: dest.selected().checked_sub(1),
+            })
+            .collect();
+        // Saving an unrelated setting must not reorder existing windows.
+        views.sort_by_key(|v| {
+            opts.selection
+                .0
+                .iter()
+                .position(|old| old.source == v.source)
+                .unwrap_or(usize::MAX)
+        });
+        next.selection = Selection(views);
+        if next.selection.check().is_err() {
+            return fail(
+                "同じ手元の画面を複数回指定しています。別の画面か「指定なし」を選んでください。",
+            );
+        }
         next.position = sides[position.selected() as usize];
         next.monitor = display.selected();
         if next.monitor >= monitors.n_items() {
@@ -454,8 +581,7 @@ pub(super) fn show(this: &Shared) {
         next.grab_shortcuts = grab.is_active();
         next.cursor = cursors[cursor.selected() as usize];
         next.clipboard = clipboard.is_active();
-        if next.mirror
-            && !opts.mirror
+        if (next.mirror || !next.selection.0.is_empty())
             && this
                 .borrow()
                 .link
@@ -495,16 +621,17 @@ pub(super) fn apply_options(this: &Shared, next: super::ConnectOptions) {
     let full = !next.windowed;
     // Compare modes only if their settings changed. Docking or a new local
     // resolution must not recreate the remote monitor on an unrelated change.
-    let mode_changed =
-        (next.size, next.refresh, next.monitor) != (opts.size, opts.refresh, opts.monitor);
+    let mode_changed = (next.size, next.refresh, next.local_index())
+        != (opts.size, opts.refresh, opts.local_index());
     let restart = (mode_changed && (w, h) != (previous.0, previous.1))
         || next.mirror != opts.mirror
+        || next.source() != opts.source()
         || (next.cursor == CursorMode::Local) != (opts.cursor == CursorMode::Local)
         || (!next.mirror
             && (next.edge != opts.edge
                 || next.position != opts.position
                 || (mode_changed && hz != previous.2)));
-    let move_fullscreen = full && next.monitor != opts.monitor;
+    let move_fullscreen = full && next.local_index() != opts.local_index();
     {
         let mut c = this.borrow_mut();
         if mode_changed || restart {
@@ -512,6 +639,9 @@ pub(super) fn apply_options(this: &Shared, next: super::ConnectOptions) {
         }
         c.stats.set_visible(next.stats);
         c.set_cursor_hidden(false);
+        if next.mirror != opts.mirror || next.selection != opts.selection {
+            c.other_selection = None;
+        }
         c.opts = next;
         c.view_indicator.set_visible(c.opts.view_only);
         if !c.opts.reconnect
@@ -533,5 +663,7 @@ pub(super) fn apply_options(this: &Shared, next: super::ConnectOptions) {
         c.sync_video();
         c.sync_edge();
         c.focus_changed();
+        drop(c);
+        Client::sync_extras(this);
     }
 }

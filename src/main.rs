@@ -55,7 +55,10 @@ enum Command {
         /// Allow paired clients to choose --mirror instead of an extra monitor
         #[arg(long)]
         allow_mirror: bool,
-        /// Let a paired viewer position its new monitor beside a single active display
+        /// Include non-primary displays in permitted mirrors, placement and edge input
+        #[arg(long)]
+        allow_displays: bool,
+        /// Let a paired viewer position its new monitor beside an active display
         #[arg(long)]
         allow_position: bool,
         /// Allow paired clients to exchange text and PNG images
@@ -98,6 +101,12 @@ enum Command {
         #[arg(long)]
         max_clients: Option<usize>,
     },
+    /// List shared host monitors, without starting a display session
+    Displays {
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+    },
     /// Lend this screen, keyboard and mouse to HOST
     Connect {
         /// Server host name, IP address or Tailscale name (default: [client] host in the config)
@@ -110,7 +119,13 @@ enum Command {
         /// Index of the local monitor to use
         #[arg(long)]
         monitor: Option<u32>,
-        /// Place the added screen relative to the host's primary (needs --allow-position)
+        /// Mirror selected host displays, e.g. 1,5 or DP-1@0,HDMI-1@1 (see displays)
+        #[arg(long, value_name = "LIST")]
+        mirror_monitors: Option<String>,
+        /// Host monitor to place the extension beside (number or connector)
+        #[arg(long, conflicts_with = "mirror")]
+        relative_to: Option<String>,
+        /// Place the added screen beside a host display (needs --allow-position)
         #[arg(long, value_enum, conflicts_with = "mirror")]
         position: Option<proto::Side>,
         /// Size of the remote monitor, WIDTHxHEIGHT (default: the local monitor's)
@@ -162,9 +177,12 @@ enum Command {
     /// Connect without a window, decode for a while and print timings
     Probe {
         host: Option<String>,
-        /// Request the server's existing primary screen (requires --allow-mirror)
+        /// Request a mirror of the server's existing screen (requires --allow-mirror)
         #[arg(long)]
         mirror: bool,
+        /// Mirror a specific display from the host list
+        #[arg(long)]
+        mirror_monitor: Option<String>,
         #[arg(long)]
         port: Option<u16>,
         #[arg(long, value_parser = proto::parse_size, default_value = "1280x720")]
@@ -289,6 +307,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
         Command::Serve {
             mirror,
             allow_mirror,
+            allow_displays,
             allow_position,
             clipboard,
             allow_sleep,
@@ -342,6 +361,8 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             let opts = server::ServeOptions {
                 fec: fec || cfg.get_parsed("server", "fec")?.unwrap_or(false),
                 keep_awake: !allow_sleep && cfg.get_parsed("server", "keep_awake")?.unwrap_or(true),
+                allow_displays: allow_displays
+                    || cfg.get_parsed("server", "allow_displays")?.unwrap_or(false),
                 allow_mirror: allow_mirror
                     || cfg.get_parsed("server", "allow_mirror")?.unwrap_or(false),
                 allow_position: allow_position
@@ -372,11 +393,22 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             };
             server::run(opts)
         }
+        Command::Displays { host, port } => {
+            let host = host_from(host, &cfg)?;
+            link::list(
+                &crypto::client_context(&cfg, &host)?,
+                net::resolve_host(&host)?,
+                port.or(cfg.get_parsed("client", "port")?)
+                    .unwrap_or(proto::DEFAULT_PORT),
+            )
+        }
         Command::Connect {
             host,
             mirror,
             port,
             monitor,
+            mirror_monitors,
+            relative_to,
             position,
             size,
             refresh,
@@ -447,7 +479,25 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                     )?,
                 )
             };
+            let extend = extend || position.is_some() || relative_to.is_some();
+            let use_mirror = !extend
+                && (mirror
+                    || mirror_monitors.is_some()
+                    || cfg.get_parsed("client", "mirror")?.unwrap_or(false));
+            let selection = client::Selection::parse(mirror_monitors.as_deref().or_else(|| {
+                if extend {
+                    None
+                } else {
+                    cfg.get("client", "mirror_monitors")
+                }
+            }))?;
+            let relative_to = relative_to.map(|s| client::selector(&s)).transpose()?;
             let opts = client::ConnectOptions {
+                selection: selection.clone(),
+                relative_to: relative_to
+                    .clone()
+                    .or_else(|| cfg.get("client", "relative_to").map(str::to_owned))
+                    .filter(|s| s != "primary"),
                 position: match position {
                     Some(side) => Some(side),
                     None => cfg
@@ -478,9 +528,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                 edge: !no_edge
                     && (edge.is_some()
                         || cfg.get_parsed("client", "edge_switch")?.unwrap_or(false)),
-                mirror: !extend
-                    && position.is_none()
-                    && (mirror || cfg.get_parsed("client", "mirror")?.unwrap_or(false)),
+                mirror: use_mirror,
                 clipboard: !no_clipboard
                     && (clipboard || cfg.get_parsed("client", "clipboard")?.unwrap_or(false)),
                 reconnect: !no_reconnect && cfg.get_parsed("client", "reconnect")?.unwrap_or(true),
@@ -499,6 +547,8 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                 stats: stats || cfg.get_parsed("client", "stats")?.unwrap_or(false),
             };
             let update = client::ViewUpdate {
+                selection: (extend || mirror_monitors.is_some()).then_some(selection),
+                relative_to,
                 monitor,
                 position,
                 size: requested_size,
@@ -516,10 +566,11 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                 ip,
                 config::client_id()?,
                 update,
-                mirror || extend || position.is_some(),
+                mirror || extend || mirror_monitors.is_some(),
             )
         }
         Command::Probe {
+            mirror_monitor,
             host,
             mirror,
             port,
@@ -536,7 +587,8 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             let ip = net::resolve_host(&host)?;
             println!("probing {host} ({ip})");
             let opts = probe::ProbeOptions {
-                mirror,
+                mirror: mirror || mirror_monitor.is_some(),
+                monitor: mirror_monitor,
                 tls: crypto::client_context(&cfg, &host)?,
                 port: port
                     .or(cfg.get_parsed("client", "port")?)

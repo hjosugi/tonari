@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-tonari は、ある Linux PC の画面・キーボード・マウスを、隣の GNOME 機に貸し出すツールです。GNOME 機から見ると、ワイヤレスディスプレイを 1 枚つないだのと同じようにモニターが増え、貸した側の PC のキーボードとマウスでそのまま操作できます。既存のプライマリ画面を共有するミラー表示も選べます。
+tonari は、ある Linux PC の画面・キーボード・マウスを、隣の GNOME 機に貸し出すツールです。GNOME 機から見ると、ワイヤレスディスプレイを 1 枚つないだのと同じようにモニターが増え、貸した側の PC のキーボードとマウスでそのまま操作できます。接続先の画面を選んでミラーすることもできます。
 
 [画面連携ガイド](https://github.com/hjosugi/tonari/tree/main/docs/display-guide)では、
 18 製品を比較し、往復時間を変えて映像の再送が間に合うか試せます。
@@ -32,6 +32,30 @@ tonari connect e14 --mirror --size 1280x720   # 転送する映像を縮小
 ```
 
 接続中の切り替えは **Ctrl+Alt+Shift+M** です。切り替えるたびに再接続します。拡張からミラーに移ると仮想モニターが消えるため、そこにあるウィンドウは別の画面へ移ります。ミラーでは本体の解像度とリフレッシュレートを保ち、映像だけを縦横比を維持して指定サイズ内に収めます。画面構成を変えた後は再接続してください。静止画面では送信頻度が下がります。
+
+### 1 番と 5 番だけをミラーする
+
+両端に複数画面対応版が必要です。配信側で `allow_mirror = true` に加えて
+`[server]` に `allow_displays = true` を設定し、サービスを再起動します。
+登録済みの全端末にメイン以外の画面の共有と操作を許可します。
+手元での選択は、この許可の範囲を制限するものではありません。
+
+歯車 →「画面」で「ミラーのみ」をオンにし、一覧の 1 番と 5 番にチェックします。
+各画面の表示先を選んで「保存して適用」を押します。オフにすると、選んだミラーと
+拡張画面を同時に使えます。ミラーの選択が空で「ミラーのみ」がオンの場合は
+メイン画面を映します。
+
+```sh
+tonari displays e14
+tonari connect e14 --mirror-monitors 1,5 --windowed
+tonari connect e14 --mirror-monitors 1@0,5@1
+tonari connect e14 --extend --monitor 0 --mirror-monitors 5@1
+tonari connect e14 --extend --relative-to 3 --position top --edge auto
+```
+
+- 接続先は `tonari displays` の **1 始まり**の番号か端子名で指定します。左から順に、同じ横位置なら上から並べます。GNOME の番号とは異なる場合があります。設定画面では端子名を保存します。端子が使えない場合、その画面を別の画面に置き換えません。
+- `@` の後は手元の `--monitor` と同じ **0 始まり**の番号です。指定を省くと最初の映像は既定の画面、追加分はウィンドウになります。`--windowed` ならすべてウィンドウです。拡張を併用するときは拡張が最初の映像です。
+- 画面ごとに 1 接続を使います。サーバーの `max_clients`（既定 4）を確認してください。最初のウィンドウを閉じるとまとめて終了します。閲覧専用は全ウィンドウに適用します。画面端の移動を管理するのは最初のウィンドウです。
 
 ## 手元にあるように感じる仕組み
 
@@ -218,7 +242,7 @@ tonari connect                 # 全画面で繋ぐ (Ctrl+Alt+Shift+D で手元�
 
 両端を 0.4.0 以降に更新し、接続先で `[server] allow_mirror = true` を設定します。登録済みの全端末に本体の操作とミラーを許可するため、登録先を確認してください。手元の歯車 →「入力と共有」で「画面端から接続先の本体へ移動」をオンにし、位置を保存します。手元の GNOME で入力共有の許可が必要です。
 
-- 拡張では `tonari connect e14 --extend --edge auto` で接続先の「ディスプレイ」設定を使えます。本体のプライマリ画面と仮想画面の 2 枚が辺で接しているときに方向を判定し、配置変更にも追従します。
+- 拡張では `tonari connect e14 --extend --edge auto` で接続先の「ディスプレイ」設定を使えます。仮想画面と共有可能な各画面が辺で接する範囲を使います。上下左右に複数の隣接画面がある配置や、1 辺の途中で移動先が変わる配置に対応します。手元では各画面の外周だけで切り替え、隣の手元画面との境目はそのまま通れます。
 - ミラーや自動判定できない構成では `tonari connect e14 --mirror --edge left` のように、手元から見た相手の位置を指定します。上下左右を判定できない場合は、位置を選ぶまで切り替えません。
 - 指定した端を越える方向に動かすと、最小化中でも相手の本体にマウスとキーが移ります。最小化中は映像を止めたまま操作できます。手元の方向に戻すか **Ctrl+Alt+Shift+D** または **Super+Esc** で解除します。`--no-edge` でその回の切り替えを無効にできます。
 - ミラーを全画面で表示している間は端で切り替えず、ポインターはウィンドウの中に留まります。映像が手元の画面全体を覆っているためです。ウィンドウ表示か最小化に戻すと切り替えが再開します。拡張では全画面でも切り替えます。
@@ -255,7 +279,7 @@ tonari connect e14 --extend --size 1280x720 --refresh 60 --cursor local --no-edg
 
 - `--cursor local` は手元で即座にポインターを描きます。接続先のマウスも使う場合は `both`、接続先の形状だけを表示する場合は `remote` を選びます。旧サーバーでは `local` でも両方が見える場合があります。
 - 歯車から手元のモニター、追加画面の位置、解像度、Hz（空欄で自動）、カーソル、転送量を選べます。同じ接続先に再度 `connect` すると、開いているウィンドウに指定した表示設定を反映します。画面モードや映像へのカーソル合成が変わると再接続します。例として `tonari connect e14 --size 1920x1080 --refresh 59.94 --max-bitrate 8000` で解像度、Hz、上限を変更できます。
-- `--position right` は本体の右側に追加画面を置きます。接続先で `[server] allow_position = true` または `serve --allow-position` が必要です。登録済み端末に一時的な配置変更を許可します。追加前に有効な画面が 1 枚の場合だけ適用し、変更できない場合は GNOME の配置を維持します。
+- `--position right` は本体の右側に追加画面を置きます。接続先で `[server] allow_position = true` または `serve --allow-position` が必要です。登録済み端末に一時的な配置変更を許可します。基準はメイン画面です。`--relative-to DP-1` などで変えられます。既存画面同士の位置関係を保ち、指定場所が埋まっている場合や複製中は GNOME の配置を維持します。
 - この配置で本体のマウスを追加画面へ動かすには、本体画面の右端を越えます。手元のマウスで本体まで操作する場合は、上記の「画面端」の許可を確認し、`--no-edge` を `--edge auto` または `--edge left` に変えます。
 
 ### 映像と通信
@@ -279,6 +303,8 @@ tonari connect e14 --extend --size 1280x720 --refresh 60 --cursor local --no-edg
 | `[client] windowed`, `grab_shortcuts`, `stats` | false, true, false | |
 | `[client] reconnect` | true | `--no-reconnect` で自動再接続を無効化 |
 | `[client] cursor` | remote | remote, local, both。`--local-cursor` と旧設定 `local_cursor = true` は both 相当 |
+| `[client] mirror_monitors` | 空欄 | ミラーする画面と表示先（例 `DP-1@0,HDMI-1@1`） |
+| `[client] relative_to` | primary | 拡張の基準画面 |
 | `[client] position` | auto | 本体から見た追加画面の位置。auto, left, right, top, bottom |
 | `[client] clipboard`, `[server] clipboard` | false, false | 両端で許可した場合のみ共有 |
 | `[client] view_only` | false | 閲覧専用で開始 |
@@ -286,6 +312,7 @@ tonari connect e14 --extend --size 1280x720 --refresh 60 --cursor local --no-edg
 | `[client] edge_switch`, `edge_position` | false, auto | 画面端で切り替える。位置は auto, left, right, top, bottom |
 | `[client] mirror` | false | 接続元からミラーを要求する |
 | `[server] allow_mirror` | false | 登録済みクライアントにミラー要求を許可する |
+| `[server] allow_displays` | false | 共有や配置の対象をメイン以外にも広げる |
 | `[server] allow_position` | false | 登録済みクライアントに追加画面の配置を許可する |
 | `[server] mirror` | false | すべての接続で本体のプライマリ画面を共有する |
 | `[server] listen`, `port` | 0.0.0.0, 7290 | 制御は TCP、映像は UDP、同じ番号 |
@@ -299,7 +326,7 @@ tonari connect e14 --extend --size 1280x720 --refresh 60 --cursor local --no-edg
 | `[server] fec` | false | 対応するクライアントへ復旧用パケットを追加送信 |
 | `[server] codec` | h264 | または h265 |
 | `[server] grace` | 20 | クライアントの戻りを待つ秒数 |
-| `[server] max_clients` | 4 | クライアントごとにモニター 1 枚 |
+| `[server] max_clients` | 4 | 同時に接続できる画面数 |
 | `[server] keep_awake` | true | 接続中は logind のスリープ抑止を保持する |
 
 ### スリープ
@@ -399,7 +426,8 @@ Tailscale、GTK、GStreamer、VA-API はこの確認の対象外です。
 cargo test
 cargo test --release packet_cost -- --ignored --nocapture
 cargo build --release --bins --examples
-scripts/desktop-e2e.py  # GTK 間の入力・共有・再接続。PyGObject と wl-clipboard が必要
+scripts/desktop-e2e.py  # GTK の入力・共有・再接続と 5 画面から 2 画面の選択
+TONARI_EDGE_E2E=1 scripts/desktop-e2e.py  # GNOME 51 の隔離環境で両端の配置変更と画面端を確認
 TONARI_E2E_SLEEP=1 scripts/e2e.sh
 TONARI_E2E_FEC=1 TONARI_E2E_DROP_EVERY=100 scripts/e2e.sh
 TONARI_E2E_MIRROR=1 scripts/e2e.sh  # ミラー・入力座標・表示切り替え

@@ -40,7 +40,8 @@ pub enum LinkEvent {
         udp: UdpSocket,
         video: Opener,
     },
-    Layout(Option<proto::Side>, u32, u32),
+    Screens(Vec<proto::Screen>),
+    Layout(Option<proto::Side>, u32, u32, Option<proto::Desktop>),
     Clipboard(crate::clipboard::Chunk),
     ClipboardUnavailable,
     /// The server reported a problem.
@@ -49,7 +50,10 @@ pub enum LinkEvent {
     Closed(String),
 }
 
+#[derive(Default)]
 pub struct Hello {
+    pub list_only: bool,
+    pub monitor: Option<String>,
     pub clock: bool,
     pub edge: bool,
     pub position: Option<proto::Side>,
@@ -59,6 +63,64 @@ pub struct Hello {
     pub height: u32,
     pub refresh: f64,
     pub client_id: String,
+}
+
+/// Numbers in the displayed list start at one. Send only exact connector
+/// names over the wire, so an output disappearing cannot renumber a request.
+pub fn resolve(screens: &[proto::Screen], name: &str) -> Option<String> {
+    let s = match name.parse::<usize>() {
+        Ok(index) => screens.get(index.checked_sub(1)?)?,
+        Err(_) => screens.iter().find(|s| s.connector == name)?,
+    };
+    Some(s.connector.clone())
+}
+
+/// Stop after the authenticated welcome. Do not create a virtual output,
+/// start a mirror, inject input, or replace an existing viewer's session.
+pub fn list(ctx: &openssl::ssl::SslContext, host: IpAddr, port: u16) -> anyhow::Result<()> {
+    let main_loop = glib::MainLoop::new(None, false);
+    let done = main_loop.clone();
+    let result = Rc::new(RefCell::new(Err(anyhow::anyhow!("no response"))));
+    let out = result.clone();
+    let _link = Link::connect(
+        ctx,
+        host,
+        port,
+        Hello {
+            list_only: true,
+            ..Default::default()
+        },
+        move |ev| match ev {
+            LinkEvent::Screens(screens) if !screens.is_empty() => {
+                for (i, s) in screens.iter().enumerate() {
+                    println!(
+                        "{}  {}  {}×{}  ({}, {}){}",
+                        i + 1,
+                        s.connector,
+                        s.width,
+                        s.height,
+                        s.area.x,
+                        s.area.y,
+                        if s.primary { "  primary" } else { "" }
+                    );
+                }
+                *out.borrow_mut() = Ok(());
+            }
+            LinkEvent::Closed(reason) => {
+                if reason != "done" {
+                    *out.borrow_mut() = Err(anyhow::anyhow!("{reason}"));
+                } else if out.borrow().is_err() {
+                    *out.borrow_mut() = Err(anyhow::anyhow!(
+                        "no shared monitors: check server version and permissions"
+                    ));
+                }
+                done.quit();
+            }
+            _ => (),
+        },
+    )?;
+    main_loop.run();
+    result.replace(Ok(()))
 }
 
 const MOTION_INTERVAL: Duration = Duration::from_millis(4);
@@ -73,11 +135,11 @@ impl Motion {
     // Merge only adjacent positions for the same display. Every click, key,
     // scroll and target switch is a barrier, even when TCP is backed up.
     fn enqueue(&mut self, msg: &Msg, now: Instant, backlogged: bool) -> Option<Msg> {
-        let motion = matches!(msg, Msg::Motion { .. } | Msg::PrimaryMotion { .. });
+        let motion = msg.motion_target().is_some();
         let compatible = self
             .pending
             .as_ref()
-            .is_none_or(|p| std::mem::discriminant(p) == std::mem::discriminant(msg));
+            .is_none_or(|p| p.motion_target() == msg.motion_target());
         let previous = if motion && compatible {
             None
         } else {
@@ -313,6 +375,7 @@ impl Link {
                 nonce,
                 udp,
                 allow_mirror,
+                screens,
             } => {
                 // Older servers ignore unknown fields. Never send a mirror
                 // request to one that might silently add a virtual monitor.
@@ -330,6 +393,24 @@ impl Link {
                 if self.inner.borrow().nonce.is_some() || nonce.len() != 32 {
                     self.close("invalid welcome");
                     return;
+                }
+                let screens = screens.unwrap_or_default();
+                if !proto::valid_screens(&screens) {
+                    self.close("invalid monitor list");
+                    return;
+                }
+                self.emit(vec![LinkEvent::Screens(screens.clone())]);
+                if self.inner.borrow().hello.list_only {
+                    self.close("done");
+                    return;
+                }
+                let requested = self.inner.borrow().hello.monitor.clone();
+                if let Some(name) = requested {
+                    let Some(connector) = resolve(&screens, &name) else {
+                        self.close("monitor unavailable: check tonari displays, server version and allow_displays");
+                        return;
+                    };
+                    self.inner.borrow_mut().hello.monitor = Some(connector);
                 }
                 let keys = {
                     let i = self.inner.borrow();
@@ -352,6 +433,7 @@ impl Link {
                         edge: i.hello.edge,
                         hide_cursor: i.hello.hide_cursor,
                         position: i.hello.position,
+                        monitor: i.hello.monitor.clone(),
                         repair: true,
                         fec: true,
                         w: i.hello.width,
@@ -368,6 +450,7 @@ impl Link {
                 self.set_punch_interval(PUNCH_FAST);
             }
             Msg::Ready {
+                monitor,
                 max_kbps,
                 position,
                 repair,
@@ -380,12 +463,20 @@ impl Link {
                 h,
                 mirror,
             } => {
+                if self.inner.borrow().hello.monitor != monitor {
+                    self.close("server did not confirm the selected monitor");
+                    return;
+                }
                 if self.inner.borrow().hello.mirror && !mirror {
                     self.close("server did not confirm mirror mode");
                     return;
                 }
                 if mirror {
-                    log::info!("mirroring the primary monitor");
+                    if let Some(name) = monitor {
+                        log::info!("mirroring {name}");
+                    } else {
+                        log::info!("mirroring the primary monitor");
+                    }
                 }
                 let video = self.inner.borrow_mut().video.take();
                 let Some(video) = video else {
@@ -427,12 +518,20 @@ impl Link {
                 }
                 return;
             }
+            Msg::Screens { screens } if self.is_ready() && proto::valid_screens(&screens) => {
+                events.push(LinkEvent::Screens(screens));
+            }
             Msg::Layout {
+                desktop,
                 side,
                 width,
                 height,
             } if self.is_ready() && self.inner.borrow().hello.edge => {
-                events.push(LinkEvent::Layout(side, width, height));
+                if desktop.as_ref().is_some_and(|d| !d.valid()) {
+                    self.close("invalid display layout");
+                    return;
+                }
+                events.push(LinkEvent::Layout(side, width, height, desktop));
             }
             Msg::Clipboard { chunk } if self.is_ready() => events.push(LinkEvent::Clipboard(chunk)),
             Msg::ClipboardFocus { active: false } if self.is_ready() => {

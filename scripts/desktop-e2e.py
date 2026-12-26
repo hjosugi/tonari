@@ -15,7 +15,7 @@ binary = Path(sys.argv[1] if len(sys.argv) > 1 else
               Path(os.getenv("CARGO_TARGET_DIR", "target")) / "release/tonari").resolve()
 work = Path(tempfile.mkdtemp(prefix="tonari-desktop-"))
 print("work dir", work, flush=True)
-port = "7392"
+port = os.getenv("TONARI_DESKTOP_PORT", "7392")
 jobs = []
 rd = "org.gnome.Mutter.RemoteDesktop"
 
@@ -37,16 +37,20 @@ def wait_for(check, timeout=10):
 
 
 class Desktop:
-    def __init__(self, role):
+    def __init__(self, role, count=1, portal=False):
         self.role = role
         self.env = dict(os.environ, WAYLAND_DISPLAY=f"tonari-{os.getpid()}-{role}",
                         GTK_A11Y="none", GDK_BACKEND="wayland", GSETTINGS_BACKEND="memory", XDG_STATE_HOME=str(work/role),
                         XDG_CONFIG_HOME=str(work/role))
+        if portal:
+            self.env.update(XDG_CURRENT_DESKTOP="GNOME", XDG_SESSION_TYPE="wayland",
+                            XDG_DATA_HOME=str(work/role), LC_ALL="C.UTF-8")
         for name in ["DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "WAYLAND_SOCKET"]:
             self.env.pop(name, None)
         m = launch(["dbus-run-session", "--", "sh", "-c",
                     'echo "$DBUS_SESSION_BUS_ADDRESS"; exec mutter --headless --wayland '
-                    '--no-x11 --virtual-monitor 1280x720 --wayland-display="$WAYLAND_DISPLAY"'],
+                    '--no-x11 ' + '--virtual-monitor 1280x720 ' * count +
+                    '--wayland-display="$WAYLAND_DISPLAY"'],
                    self.env, role+".log", stdout=sp.PIPE)
         address = m.stdout.readline().decode().strip()
         assert address and address != os.getenv("DBUS_SESSION_BUS_ADDRESS")
@@ -161,7 +165,200 @@ def extension(host, client):
     print("extended pointer, layout changes and live display options OK")
 
 
-try:
+def edge_switching():
+    # Optional: GNOME 51's InputCapture dialog at 1280x720, default font size.
+    # The two clicks below are exclusively on the disposable client bus.
+    host, client = Desktop("edge-host", 2), Desktop("edge-client", 2, portal=True)
+    (work/"edge-host/tonari/config").write_text(f"[server]\nclients = {client.pin}\n")
+    (work/"edge-client/tonari/config").write_text(f"[peers]\n127.0.0.1 = {host.pin}\n")
+    server = launch([binary, "serve", "--listen", "127.0.0.1", "--port", port,
+                     "--allow", "127.0.0.1", "--allow-position", "--allow-mirror",
+                     "--allow-displays"], host.env, "edge-server.log")
+    wait_for(lambda: "listening on" in (work/"edge-server.log").read_text())
+    signals = work/"portal.log"
+    launch(["dbus-monitor", "--session", "interface='org.freedesktop.portal.InputCapture'"],
+           client.env, signals.name)
+    log = work/"edge.log"
+    viewer = launch([binary, "connect", "127.0.0.1", "--port", port, "--no-grab",
+                     "--edge", "auto", "--extend", "--position", "right",
+                     "--relative-to", "2", "--size", "1280x720"], client.env, log.name)
+    wait_for(lambda: "display caps:" in log.read_text() and
+             "member=Start" in signals.read_text(), timeout=60)
+    a, b, extra = sorted(host.monitors(), key=host.monitors().get)
+    logs = [work/f"edge-{i}.log" for i in range(2)]
+    def logger(name, path):
+        job = launch([binary.parent/"examples/input-logger", path, "--output="+name],
+                     dict(host.env, GDK_DEBUG="no-portals", GIO_USE_VFS="local"), path.stem+"-window.log")
+        wait_for(lambda: path.exists() and "ready" in path.read_text(), timeout=30)
+        return job
+
+    windows = [logger(name, path) for name, path in zip([a, b], logs)]
+    time.sleep(1)
+    client.click(819, 333)
+    client.click(845, 232)
+    wait_for(lambda: "screen edge enabled" in log.read_text())
+
+    def motion(dx, dy, count):
+        for _ in range(count):
+            client.call("NotifyPointerMotionRelative", "(dd)", (dx, dy))
+            time.sleep(.03)
+        time.sleep(.15)
+
+    def button(screen, count):
+        for state in (True, False):
+            client.call("NotifyPointerButton", "(ib)", (272, state))
+            time.sleep(.05)
+        wait_for(lambda: logs[screen].read_text().count("button 1 at") == count)
+
+    motion(1000, 88, 1)
+    motion(-1400, 0, 1)
+    assert "member=Activated" not in signals.read_text(), "captured an internal seam"
+    motion(-52, 0, 17)
+    button(1, 1)
+    motion(-100, 0, 14)
+    button(0, 1)
+    motion(100, 0, 20)
+    wait_for(lambda: "member=Release" in signals.read_text())
+    # Stack the two local displays and use the second left-hand barrier.
+    left, right = sorted(client.monitors(), key=client.monitors().get)
+    sp.run(["gdctl", "set", "-L", "-M", left, "--primary", "-L", "-M", right,
+            "--below", left], env=client.env, check=True)
+    wait_for(lambda: "enabled (2 segments)" in log.read_text())
+    motion(400, 720, 1)
+    motion(-52, 0, 17)
+    button(1, 2)
+    motion(100, 0, 7)
+    wait_for(lambda: signals.read_text().count("member=Release") == 2)
+    assert "double 1040" in signals.read_text().split("member=Release")[-1]
+    # Move the extension above the primary. Both physical origins change,
+    # so input needs new RecordMonitor paths and the local bottom edge.
+    sp.run(["gdctl", "set", "-L", "-M", a, "--primary", "-L", "-M", b, "--right-of",
+            a, "-L", "-M", extra, "--above", a], env=host.env, check=True)
+    assert host.monitors()[a] == (0, 720), host.monitors()
+    wait_for(lambda: log.read_text().count("screen edge enabled") >= 3)
+    # Mutter may move fullscreen windows while applying the new layout.
+    # Place a fresh target on the connector we expect to enter.
+    for window in windows:
+        window.terminate()
+        window.wait(timeout=6)
+    logs[0] = work/"rearranged.log"
+    logger(a, logs[0])
+    time.sleep(.5)
+    motion(0, 100, 8)
+    button(0, 1)
+    motion(0, -100, 7)
+    wait_for(lambda: signals.read_text().count("member=Release") == 3)
+    assert signals.read_text().count("member=Start") == 1
+    assert "NotifyPointerMotionAbsolute failed" not in (work/"edge-server.log").read_text()
+    viewer.terminate()
+    assert viewer.wait(timeout=8) == 0
+    server.terminate()
+    server.wait(timeout=6)
+    print("InputCapture on two displays per side, local and remote rearrangement OK")
+
+
+def multi_display():
+    host, client = Desktop("multi-host", 5), Desktop("multi-client", 2)
+    (work/"multi-host/tonari/config").write_text(f"[server]\nclients = {client.pin}\n")
+    (work/"multi-client/tonari/config").write_text(f"[peers]\n127.0.0.1 = {host.pin}\n")
+    args = [binary, "serve", "--listen", "127.0.0.1", "--port", port, "--allow",
+            "127.0.0.1", "--allow-position", "--allow-mirror"]
+    address = ["127.0.0.1", "--port", port]
+    connect = [binary, "connect", *address, "--no-grab"]
+    def displays():
+        return [line.split()[1] for line in sp.check_output(
+            [binary, "displays", *address], env=client.env, text=True, timeout=10).splitlines()]
+
+    initial = host.monitors()
+    expected = sorted(initial, key=initial.get)
+    assert len(expected) == 5 and len(client.monitors()) == 2
+    restricted = launch(args, host.env, "restricted.log")
+    wait_for(lambda: "listening on" in (work/"restricted.log").read_text())
+    assert displays() == expected[:1]
+    denied = sp.run([binary, "probe", *address, "--mirror-monitor", expected[4], "--seconds", "2"],
+                    env=client.env, capture_output=True, text=True, timeout=10)
+    assert denied.returncode and "monitor unavailable" in denied.stderr, denied.stderr
+    assert "RecordMonitor" not in (work/"restricted.log").read_text()
+    restricted.terminate()
+    restricted.wait(timeout=6)
+    server = launch([*args, "--allow-displays"], host.env, "multi-server.log")
+    wait_for(lambda: "listening on" in (work/"multi-server.log").read_text())
+    assert displays() == expected
+    assert host.monitors() == initial and "Record" not in (work/"multi-server.log").read_text()
+    logs = [work/f"out-{i}.log" for i in range(5)]
+    for i, name in enumerate(expected):
+        launch([binary.parent/"examples/input-logger", logs[i], "--output="+name],
+               host.env, f"out-{i}-window.log")
+        wait_for(lambda: logs[i].exists() and "ready" in logs[i].read_text(), timeout=30)
+    log = work/"multi-view.log"
+    viewer = launch([*connect, "--mirror-monitors", "1@0,5@1", "--size", "960x540"],
+                    client.env, log.name)
+    wait_for(lambda: log.read_text().count("display caps:") >= 2, timeout=45)
+    assert host.monitors() == initial
+    assert log.read_text().count("mirroring ") == 2
+    assert all(f"mirroring {expected[i]}" in log.read_text() for i in (0, 4))
+    assert (work/"multi-server.log").read_text().count("RecordMonitor") == 2
+    # GDK and Mutter need not enumerate the local outputs in the same order.
+    # Click the centre of each and check both the destinations and the scale.
+    for x in (640, 1920):
+        client.click(x, 360)
+    wait_for(lambda: all("button 1 at 640,360" in logs[i].read_text() for i in (0,4)))
+    assert all("button" not in logs[i].read_text() for i in (1,2,3))
+    sp.run([*connect, "--view-only"], env=client.env, timeout=10, check=True)
+    before = [p.read_text().count("button") for p in logs]
+    for x in (640, 1920):
+        client.click(x, 360)
+    assert before == [p.read_text().count("button") for p in logs]
+    print("5 host and 2 local displays: mirrors 1 and 5, scaled clicks, opt-in and view-only OK", flush=True)
+    sp.run([*connect, "--extend", "--mirror-monitors", "5@1", "--monitor", "0",
+            "--relative-to", "3", "--position", "top"], env=client.env, check=True, timeout=15)
+    wait_for(lambda: len(host.monitors()) == 6 and log.read_text().count("display caps:") >= 4, timeout=45)
+    positions = host.monitors()
+    extra, = positions.keys() - initial.keys()
+    assert positions[extra] == (initial[expected[2]][0], 0), positions
+    assert all(positions[k] == (x, y+540) for k, (x, y) in initial.items()), positions
+    assert displays() == expected, "a client output was offered as a mirror"
+    # Toggle to mirror-only and back. Neither switch may expose the primary
+    # instead of the chosen fifth screen, or forget the additional mirror.
+    start = len(log.read_text())
+    sp.run([binary, "connect", *address, "--mirror"], env=client.env, check=True, timeout=10)
+    wait_for(lambda: len(host.monitors()) == 5 and "display caps:" in log.read_text()[start:])
+    assert f"mirroring {expected[4]}" in log.read_text()[start:]
+    client.chord(29, 56, 42, 50)
+    wait_for(lambda: len(host.monitors()) == 6 and log.read_text()[start:].count("display caps:") == 3)
+    assert log.read_text()[start:].count(f"mirroring {expected[4]}") == 2
+    assert "mirroring the primary" not in log.read_text()
+    viewer.terminate()
+    assert viewer.wait(timeout=8) == 0
+    wait_for(lambda: len(host.monitors()) == 5)
+    print("extension at a selected host monitor, mixed mirrors and mode switching OK", flush=True)
+
+    # The second screen occupies the requested position. A fallback to GNOME
+    # should not change the requested position used to match a brief reconnect.
+    occupied = [*connect, "--extend", "--position", "right", "--relative-to", "1", "--size", "960x540"]
+    viewer = launch(occupied, client.env, "occupied.log")
+    wait_for(lambda: "display caps:" in (work/"occupied.log").read_text())
+    fallback = host.monitors()
+    assert len(fallback) == 6 and all(fallback[k] == v for k, v in initial.items()), fallback
+    viewer.kill()
+    viewer.wait(timeout=6)
+    server_log = work/"multi-server.log"
+    wait_for(lambda: "keeping the monitor" in server_log.read_text())
+    count = server_log.read_text().count("RecordVirtual")
+    viewer = launch(occupied, client.env, "rejoin.log")
+    wait_for(lambda: "display caps:" in (work/"rejoin.log").read_text())
+    assert host.monitors() == fallback
+    assert "reusing the virtual monitor" in server_log.read_text()
+    assert server_log.read_text().count("RecordVirtual") == count
+    viewer.terminate()
+    assert viewer.wait(timeout=8) == 0
+    wait_for(lambda: len(host.monitors()) == 5)
+    server.terminate()
+    server.wait(timeout=6)
+    print("occupied position and reuse after an interrupted connection OK", flush=True)
+
+
+def single_display():
     host, client = Desktop("host"), Desktop("client")
     (work/"host/tonari/config").write_text(f"[server]\nclients = {client.pin}\n")
     (work/"client/tonari/config").write_text(f"[peers]\n127.0.0.1 = {host.pin}\n")
@@ -284,6 +481,15 @@ try:
     client.chord(29, 56, 42, 16)
     assert gui.wait(timeout=4) == 0
     print("clipboard and retry opt-outs OK")
+
+
+try:
+    if os.getenv("TONARI_EDGE_E2E") == "1":
+        edge_switching()
+    else:
+        if os.getenv("TONARI_MULTI_ONLY") != "1":
+            single_display()
+        multi_display()
 finally:
     # dbus-run-session does not stop the compositor and the services it started.
     for job in reversed(jobs):

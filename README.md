@@ -5,7 +5,7 @@
 tonari lends the screen, keyboard and mouse of one Linux PC to a GNOME machine
 next to it. The GNOME machine sees an extra monitor, as if a wireless display
 had been plugged in, and the lending PC's keyboard and mouse drive it. You can
-also mirror the primary screen of the existing session.
+also mirror selected screens of the existing session.
 
 The [Japanese display guide](https://github.com/hjosugi/tonari/tree/main/docs/display-guide)
 compares 18 products, explains video recovery with an interactive latency
@@ -43,6 +43,36 @@ the virtual output and moves its windows to another monitor. Mirroring preserves
 the server's resolution and refresh rate. The stream fits inside the requested
 size and keeps its aspect ratio. Reconnect after changing the monitor layout.
 An idle desktop sends fewer frames.
+
+### Mirror just screens 1 and 5
+
+Use a build with multi-display support on both PCs. On the server, set
+`allow_displays = true` alongside `allow_mirror = true` in `[server]` and
+restart the service. This gives **every paired client** access to the other
+active displays. Choosing fewer displays on the viewer leaves the host permissions unchanged.
+
+In the gear menu under **画面**, check **ミラーのみ**, select screens 1 and 5,
+choose their local destinations and save. Uncheck **ミラーのみ** to add a
+virtual screen alongside the mirrors. Mirror-only mode with no selection
+uses the primary screen.
+
+```sh
+tonari displays e14
+tonari connect e14 --mirror-monitors 1,5 --windowed
+tonari connect e14 --mirror-monitors 1@0,5@1
+tonari connect e14 --extend --monitor 0 --mirror-monitors 5@1
+tonari connect e14 --extend --relative-to 3 --position top --edge auto
+```
+
+- Select by connector or **one-based** number from `tonari displays`, ordered
+  left to right, then top to bottom at the same x. GNOME's numbers may differ.
+  Saved selections use connector names. Missing connectors stay unavailable.
+- After `@`, local indices start at **zero**, like `--monitor`. Without a
+  destination the first view uses the default monitor and extra mirrors open
+  in windows. The extension is first when present. Use `--windowed` for all.
+- Each view takes one of the server's `max_clients` slots (default 4).
+  The first window owns edge switching and closes the group on exit.
+  View-only applies to the whole group.
 
 ## What makes it feel local
 
@@ -275,8 +305,9 @@ primary display. In Settings → 入力と共有, enable screen-edge switching a
 save the position. Grant input sharing through the local GNOME prompt.
 
 - With `tonari connect e14 --extend --edge auto`, tonari follows the host's
-  GNOME Displays layout when the primary and virtual monitors are its only
-  two logical displays and share an edge.
+  GNOME Displays layout across all shared displays touching the extension.
+  Each shared part of an edge can lead to a different monitor. The viewer
+  switches only at exposed edges, leaving local monitor seams free.
 - For a mirror or ambiguous layout, choose the other PC's position relative
   to this PC, e.g. `tonari connect e14 --mirror --edge left`. Automatic mode
   waits for a known layout.
@@ -338,9 +369,9 @@ tonari connect e14 --extend --size 1280x720 --refresh 60 --cursor local --no-edg
   Changing the display mode or cursor embedding reconnects.
 - `--position right` places the new screen to the right of the host primary.
   The host must opt in with `[server] allow_position = true` or
-  `serve --allow-position`. Paired viewers may temporarily place the new
-  display only when a single output was active before connecting. The
-  session keeps GNOME's layout if placement is unavailable.
+  `serve --allow-position`. Use `--relative-to DP-1` to select a different
+  reference monitor. Temporary placement preserves existing relative positions.
+  Occupied positions and cloned layouts keep GNOME's placement.
 - With that layout, move the host mouse past its right edge. To move the
   viewer mouse back to the host, enable the screen edge permissions above
   and replace `--no-edge` with `--edge auto` or `--edge left`.
@@ -410,13 +441,16 @@ under `[client]` or `[server]`:
 | `[client] windowed`, `grab_shortcuts`, `stats` | false, true, false | |
 | `[client] reconnect` | true | `--no-reconnect` disables retries |
 | `[client] cursor` | remote | remote, local, both. `--local-cursor` and legacy `local_cursor = true` select both |
-| `[client] position` | auto | new display relative to the host primary (auto, left, right, top, bottom) |
+| `[client] mirror_monitors` | empty | selected mirrors, e.g. `DP-1@0,HDMI-1@1` |
+| `[client] relative_to` | primary | reference display for extension |
+| `[client] position` | auto | new display beside the chosen host monitor (auto, left, right, top, bottom) |
 | `[client] clipboard`, `[server] clipboard` | false, false | both ends must opt in |
 | `[client] view_only` | false | start in view-only mode |
 | `[client] protect_corners` | true | keep screen corners local |
 | `[client] edge_switch`, `edge_position` | false, auto | switch at the screen edge (auto, left, right, top, bottom) |
 | `[client] mirror` | false | request a mirror on connect |
 | `[server] allow_mirror` | false | let paired clients request a mirror |
+| `[server] allow_displays` | false | include non-primary displays in permitted sharing and placement |
 | `[server] allow_position` | false | let paired clients position their new display |
 | `[server] mirror` | false | always share the primary screen |
 | `[server] listen`, `port` | 0.0.0.0, 7290 | TCP for control, UDP for video, same port |
@@ -430,7 +464,7 @@ under `[client]` or `[server]`:
 | `[server] fec` | false | send parity to compatible clients |
 | `[server] codec` | h264 | or h265 |
 | `[server] grace` | 20 | seconds a monitor waits for its client to return |
-| `[server] max_clients` | 4 | one monitor per client |
+| `[server] max_clients` | 4 | maximum concurrent views |
 | `[server] keep_awake` | true | hold a logind sleep inhibitor while a client is ready |
 
 ### Sleep
@@ -532,7 +566,8 @@ GStreamer and VA-API.
 cargo test
 cargo test --release packet_cost -- --ignored --nocapture
 cargo build --release --bins --examples
-scripts/desktop-e2e.py  # desktop controls and sharing, needs PyGObject and wl-clipboard
+scripts/desktop-e2e.py  # controls, sharing and selective mirrors, needs PyGObject and wl-clipboard
+TONARI_EDGE_E2E=1 scripts/desktop-e2e.py  # isolated GNOME 51, rearrange both desktops during InputCapture
 TONARI_E2E_SLEEP=1 scripts/e2e.sh
 TONARI_E2E_FEC=1 TONARI_E2E_DROP_EVERY=100 scripts/e2e.sh
 TONARI_E2E_MIRROR=1 scripts/e2e.sh  # mirror, pointer scaling, mode switching

@@ -4,7 +4,7 @@
 //! session to the D-Bus connection that created it, so the monitor goes away
 //! by itself if this process dies.
 
-use crate::proto::Side;
+use crate::proto::{Desktop, Rect, Screen, Side};
 use anyhow::{Context, ensure};
 use gtk4::gio;
 use gtk4::gio::prelude::*;
@@ -20,19 +20,47 @@ const SC_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";
 const DISPLAY: &str = "org.gnome.Mutter.DisplayConfig";
 const DISPLAY_PATH: &str = "/org/gnome/Mutter/DisplayConfig";
 
-/// The source geometry is in stream pixels. Mutter applies the desktop
-/// scale and monitor origin to absolute input after we undo any downscaling.
+/// One logical monitor. Keep Mutter's monitor spec private (it includes a
+/// serial number). Only send the connector and geometry to an allowed peer.
 #[derive(Debug, Clone)]
-pub struct Primary {
-    pub connector: String,
-    pub width: u32,
-    pub height: u32,
-    pub refresh: f64,
+pub struct Output {
+    pub screen: Screen,
+    refresh: f64,
+    logical: Variant,
+    mode: Variant,
+    properties: Variant,
 }
 
-impl Primary {
-    fn state(bus: &gio::DBusConnection) -> Result<Variant, glib::Error> {
-        call(
+impl Output {
+    fn spec(&self) -> Variant {
+        self.logical.child_value(5).child_value(0)
+    }
+
+    fn remote(&self) -> bool {
+        self.logical.child_value(5).iter().any(|s| {
+            s.child_get::<String>(1) == "MetaVendor"
+                && s.child_get::<String>(2) == "Virtual remote monitor"
+        })
+    }
+
+    pub fn fit(&self, width: u32, height: u32) -> (u32, u32, f64) {
+        let s = &self.screen;
+        let scale = (f64::from(width) / f64::from(s.width))
+            .min(f64::from(height) / f64::from(s.height))
+            .min(1.);
+        let even = |n| ((f64::from(n) * scale).round() as u32 & !1).max(2);
+        (even(s.width), even(s.height), self.refresh)
+    }
+}
+
+pub struct Snapshot {
+    state: Variant,
+    outputs: Vec<Output>,
+}
+
+impl Snapshot {
+    pub fn current(bus: &gio::DBusConnection) -> anyhow::Result<Self> {
+        let state = call(
             bus,
             DISPLAY,
             DISPLAY_PATH,
@@ -40,240 +68,254 @@ impl Primary {
             "GetCurrentState",
             None,
             "(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})",
-        )
-    }
-    pub fn current(bus: &gio::DBusConnection) -> anyhow::Result<Self> {
-        let state = Self::state(bus)?;
-        let logical = state
-            .child_value(2)
-            .iter()
-            .find(|m| m.child_get::<bool>(4) && m.child_value(5).n_children() > 0)
-            .ok_or_else(|| anyhow::anyhow!("no active primary monitor to mirror"))?;
-        let spec = logical.child_value(5).child_value(0);
-        let monitor = state
-            .child_value(1)
-            .iter()
-            .find(|m| m.child_value(0) == spec)
-            .ok_or_else(|| anyhow::anyhow!("primary monitor disappeared"))?;
-        let mode = monitor
-            .child_value(1)
-            .iter()
-            .find(|mode| {
-                glib::VariantDict::new(Some(&mode.child_value(6)))
-                    .lookup::<bool>("is-current")
-                    .ok()
-                    .flatten()
-                    == Some(true)
-            })
-            .ok_or_else(|| anyhow::anyhow!("primary monitor has no active mode"))?;
-        let mut width = u32::try_from(mode.child_get::<i32>(1))?;
-        let mut height = u32::try_from(mode.child_get::<i32>(2))?;
-        // Quarter turns, including flipped orientations.
-        if logical.child_get::<u32>(3) % 2 != 0 {
-            std::mem::swap(&mut width, &mut height);
+        )?;
+        let props = glib::VariantDict::new(Some(&state.child_value(3)));
+        let physical = props.lookup::<u32>("layout-mode")? == Some(2);
+        let mut outputs = Vec::new();
+        for logical in state.child_value(2).iter() {
+            let specs = logical.child_value(5);
+            ensure!(specs.n_children() > 0, "empty logical monitor");
+            let spec = specs.child_value(0);
+            let output = state
+                .child_value(1)
+                .iter()
+                .find(|o| o.child_value(0) == spec)
+                .context("output disappeared")?;
+            let mode = output
+                .child_value(1)
+                .iter()
+                .find(|mode| {
+                    glib::VariantDict::new(Some(&mode.child_value(6)))
+                        .lookup::<bool>("is-current")
+                        .ok()
+                        .flatten()
+                        == Some(true)
+                })
+                .context("missing current mode")?;
+            let mut width = u32::try_from(mode.child_get::<i32>(1))?;
+            let mut height = u32::try_from(mode.child_get::<i32>(2))?;
+            if logical.child_get::<u32>(3) % 2 != 0 {
+                std::mem::swap(&mut width, &mut height);
+            }
+            let refresh = mode.child_get::<f64>(3);
+            let scale = if physical {
+                1.
+            } else {
+                logical.child_get::<f64>(2)
+            };
+            ensure!(
+                scale.is_finite()
+                    && scale > 0.
+                    && refresh.is_finite()
+                    && refresh > 0.
+                    && width >= 64
+                    && height >= 64,
+                "invalid output mode"
+            );
+            let area = Rect {
+                x: logical.child_get(0),
+                y: logical.child_get(1),
+                w: (f64::from(width) / scale).round() as i32,
+                h: (f64::from(height) / scale).round() as i32,
+            };
+            ensure!(area.valid(), "invalid screen geometry");
+            let screen = Screen {
+                connector: spec.child_get(0),
+                area,
+                width,
+                height,
+                primary: logical.child_get(4),
+            };
+            outputs.push(Output {
+                screen,
+                refresh,
+                logical,
+                mode,
+                properties: output.child_value(2),
+            });
         }
-        let refresh = mode.child_get::<f64>(3);
-        anyhow::ensure!(
-            width >= 64 && height >= 64 && refresh.is_finite() && refresh > 0.,
-            "invalid primary monitor mode"
-        );
-        Ok(Self {
-            connector: spec.child_get(0),
-            width,
-            height,
-            refresh,
+        // Stable numbering within this snapshot, independent of D-Bus enumeration.
+        outputs.sort_by_key(|o| (o.screen.area.x, o.screen.area.y));
+        Ok(Self { state, outputs })
+    }
+
+    pub fn physical(&self, multi: bool) -> impl Iterator<Item = &Output> {
+        self.outputs
+            .iter()
+            .filter(move |o| !o.remote() && (multi || o.screen.primary))
+    }
+
+    pub fn screens(&self, multi: bool) -> Vec<Screen> {
+        self.physical(multi).map(|o| o.screen.clone()).collect()
+    }
+
+    pub fn select(&self, name: Option<&str>, multi: bool) -> anyhow::Result<&Output> {
+        self.physical(multi)
+            .find(|o| name.map_or(o.screen.primary, |n| n == o.screen.connector))
+            .context("requested monitor is inactive or not shared")
+    }
+
+    // Diff the complete specs, including serial. Neither enumeration order nor
+    // a Meta-* connector alone identifies the monitor belonging to this call.
+    fn added(&self, before: &Self) -> Option<&Output> {
+        if self.outputs.len() != before.outputs.len() + 1
+            || !before
+                .outputs
+                .iter()
+                .all(|b| self.outputs.iter().any(|o| o.spec() == b.spec()))
+        {
+            return None;
+        }
+        self.outputs.iter().find(|o| {
+            o.remote()
+                && o.logical.child_value(5).n_children() == 1
+                && !before.outputs.iter().any(|b| b.spec() == o.spec())
         })
     }
 
-    /// Keep the physical aspect ratio. The requested mode is a ceiling, and
-    /// the NV12 encoder needs even dimensions.
-    pub fn fit(&self, width: u32, height: u32) -> (u32, u32, f64) {
-        let scale = (f64::from(width) / f64::from(self.width))
-            .min(f64::from(height) / f64::from(self.height))
-            .min(1.);
-        let even = |n| ((f64::from(n) * scale).round() as u32 & !1).max(2);
-        (even(self.width), even(self.height), self.refresh)
-    }
-}
-
-// Snapshot the single active connector before RecordVirtual. Never infer
-// ownership from the order of displays or from a "Meta-" prefix alone.
-fn single_output(bus: &gio::DBusConnection) -> Option<Variant> {
-    let logical = Primary::state(bus).ok()?.child_value(2);
-    if logical.n_children() != 1 {
-        return None;
-    }
-    let specs = logical.child_value(0).child_value(5);
-    (specs.n_children() == 1).then(|| specs.child_value(0))
-}
-
-fn origins(side: Side, main: (i32, i32), extra: (i32, i32)) -> [(i32, i32); 2] {
-    match side {
-        Side::Left => [(extra.0, 0), (0, 0)],
-        Side::Right => [(0, 0), (main.0, 0)],
-        Side::Top => [(0, extra.1), (0, 0)],
-        Side::Bottom => [(0, 0), (0, main.1)],
-    }
-}
-
-/// Only change origins, temporarily, at the serial we just inspected. Reject
-/// cloned, leased and multi-output layouts instead of rebuilding them.
-fn place_new_output(
-    bus: &gio::DBusConnection,
-    original: &Variant,
-    side: Side,
-) -> anyhow::Result<()> {
-    let state = Primary::state(bus)?;
-    let outputs = state.child_value(1);
-    let logical = state.child_value(2);
-    ensure!(logical.n_children() == 2, "expected two active displays");
-    for output in outputs.iter() {
-        let props = glib::VariantDict::new(Some(&output.child_value(2)));
-        ensure!(
-            props.lookup::<bool>("is-for-lease")? != Some(true),
-            "leased display"
-        );
-    }
-    let props = glib::VariantDict::new(Some(&state.child_value(3)));
-    let physical = props.lookup::<u32>("layout-mode")? == Some(2);
-    let mut screens = Vec::new();
-    let mut sizes = [(0, 0); 2];
-    for primary in [true, false] {
-        let screen = logical
-            .iter()
-            .find(|l| l.child_get::<bool>(4) == primary)
-            .context("primary display changed")?;
-        let specs = screen.child_value(5);
-        ensure!(specs.n_children() == 1, "cloned output");
-        let spec = specs.child_value(0);
-        if primary {
-            ensure!(spec == *original, "primary display changed");
-        } else {
+    /// Only translate the existing layout as a unit. Never change relative
+    /// positions, scale, orientation, mode, or the primary monitor.
+    fn place(
+        &self,
+        bus: &gio::DBusConnection,
+        before: &Self,
+        extra: &Output,
+        anchor: Option<&str>,
+        side: Side,
+    ) -> anyhow::Result<()> {
+        for output in self.state.child_value(1).iter() {
+            let props = glib::VariantDict::new(Some(&output.child_value(2)));
             ensure!(
-                spec.child_get::<String>(1) == "MetaVendor"
-                    && spec.child_get::<String>(2) == "Virtual remote monitor",
-                "unexpected second display"
+                props.lookup::<bool>("is-for-lease")? != Some(true),
+                "leased display"
             );
         }
-        let output = outputs
-            .iter()
-            .find(|o| o.child_value(0) == spec)
-            .context("output disappeared")?;
-        let mode = output
-            .child_value(1)
-            .iter()
-            .find(|mode| {
-                glib::VariantDict::new(Some(&mode.child_value(6)))
-                    .lookup::<bool>("is-current")
-                    .ok()
-                    .flatten()
-                    == Some(true)
-            })
-            .context("missing current mode")?;
-        let scale = screen.child_get::<f64>(2);
-        let transform = screen.child_get::<u32>(3);
-        let divisor = if physical { 1. } else { scale };
-        let dim = |i| (f64::from(mode.child_get::<i32>(i)) / divisor).round() as i32;
-        sizes[screens.len()] = if transform % 2 == 0 {
-            (dim(1), dim(2))
-        } else {
-            (dim(2), dim(1))
-        };
-        let current = glib::VariantDict::new(Some(&output.child_value(2)));
-        let options = glib::VariantDict::new(None);
-        for key in ["color-mode", "rgb-range"] {
-            if let Some(value) = current.lookup_value(key, Some(VariantTy::UINT32)) {
-                options.insert_value(key, &value);
+        let main = before.select(anchor, true)?;
+        let mut areas = Vec::new();
+        for o in &self.outputs {
+            ensure!(o.logical.child_value(5).n_children() == 1, "cloned output");
+            if o.spec() == extra.spec() {
+                areas.push(beside(main.screen.area, o.screen.area, side));
+            } else {
+                let old = before
+                    .outputs
+                    .iter()
+                    .find(|b| b.spec() == o.spec())
+                    .context("monitor changed")?;
+                ensure!(
+                    old.logical.child_value(5).n_children() == 1
+                        && old.screen.primary == o.screen.primary
+                        && old.mode.child_value(0) == o.mode.child_value(0)
+                        && old.logical.child_value(2) == o.logical.child_value(2)
+                        && old.logical.child_value(3) == o.logical.child_value(3),
+                    "layout changed"
+                );
+                areas.push(old.screen.area);
             }
         }
-        // Leaving this out turns underscanning off.
-        if let Some(on) = current.lookup::<bool>("is-underscanning")? {
-            options.insert_value("underscanning", &on.to_variant());
+        normalize(&mut areas)?;
+        if self
+            .outputs
+            .iter()
+            .zip(&areas)
+            .all(|(o, area)| o.screen.area == *area)
+        {
+            return Ok(());
         }
-        let monitor =
-            Variant::tuple_from_iter([spec.child_value(0), mode.child_value(0), options.end()]);
-        screens.push((screen, monitor));
-    }
-    let positions = origins(side, sizes[0], sizes[1]);
-    if screens
-        .iter()
-        .zip(positions)
-        .all(|((s, _), p)| (s.child_get::<i32>(0), s.child_get::<i32>(1)) == p)
-    {
-        return Ok(());
-    }
-    let layout = screens
-        .into_iter()
-        .zip(positions)
-        .map(|((screen, output), (x, y))| {
+        let layout = self.outputs.iter().zip(areas).map(|(o, area)| {
+            let current = glib::VariantDict::new(Some(&o.properties));
+            let options = glib::VariantDict::new(None);
+            for key in ["color-mode", "rgb-range"] {
+                if let Some(value) = current.lookup_value(key, Some(VariantTy::UINT32)) {
+                    options.insert_value(key, &value);
+                }
+            }
+            if let Ok(Some(on)) = current.lookup::<bool>("is-underscanning") {
+                options.insert_value("underscanning", &on.to_variant());
+            }
+            let monitor = Variant::tuple_from_iter([
+                o.spec().child_value(0),
+                o.mode.child_value(0),
+                options.end(),
+            ]);
             Variant::tuple_from_iter([
-                x.to_variant(),
-                y.to_variant(),
-                screen.child_value(2),
-                screen.child_value(3),
-                screen.child_value(4),
-                Variant::array_from_iter_with_type(VariantTy::new("(ssa{sv})").unwrap(), [output]),
+                area.x.to_variant(),
+                area.y.to_variant(),
+                o.logical.child_value(2),
+                o.logical.child_value(3),
+                o.logical.child_value(4),
+                Variant::array_from_iter_with_type(VariantTy::new("(ssa{sv})").unwrap(), [monitor]),
             ])
         });
-    let config = glib::VariantDict::new(None);
-    if props.lookup::<bool>("supports-changing-layout-mode")? == Some(true)
-        && let Some(mode) = props.lookup_value("layout-mode", Some(VariantTy::UINT32))
-    {
-        config.insert_value("layout-mode", &mode);
+        let props = glib::VariantDict::new(Some(&self.state.child_value(3)));
+        let config = glib::VariantDict::new(None);
+        if props.lookup::<bool>("supports-changing-layout-mode")? == Some(true)
+            && let Some(mode) = props.lookup_value("layout-mode", Some(VariantTy::UINT32))
+        {
+            config.insert_value("layout-mode", &mode);
+        }
+        let args = Variant::tuple_from_iter([
+            self.state.child_value(0),
+            1u32.to_variant(), // temporary
+            Variant::array_from_iter_with_type(
+                VariantTy::new("(iiduba(ssa{sv}))").unwrap(),
+                layout,
+            ),
+            config.end(),
+        ]);
+        call(
+            bus,
+            DISPLAY,
+            DISPLAY_PATH,
+            DISPLAY,
+            "ApplyMonitorsConfig",
+            Some(&args),
+            "()",
+        )?;
+        Ok(())
     }
-    let args = Variant::tuple_from_iter([
-        state.child_value(0),
-        1u32.to_variant(), // temporary
-        Variant::array_from_iter_with_type(VariantTy::new("(iiduba(ssa{sv}))").unwrap(), layout),
-        config.end(),
-    ]);
-    call(
-        bus,
-        DISPLAY,
-        DISPLAY_PATH,
-        DISPLAY,
-        "ApplyMonitorsConfig",
-        Some(&args),
-        "()",
-    )?;
+}
+
+fn beside(target: Rect, mut extra: Rect, side: Side) -> Rect {
+    extra.x = target.x;
+    extra.y = target.y;
+    match side {
+        Side::Left => extra.x -= extra.w,
+        Side::Right => extra.x += target.w,
+        Side::Top => extra.y -= extra.h,
+        Side::Bottom => extra.y += target.h,
+    }
+    extra
+}
+
+fn normalize(areas: &mut [Rect]) -> anyhow::Result<()> {
+    let x = areas.iter().map(|r| r.x).min().context("no outputs")?;
+    let y = areas.iter().map(|r| r.y).min().unwrap();
+    for (i, r) in areas.iter().enumerate() {
+        ensure!(
+            !areas[..i].iter().any(|p| p.overlaps(*r)),
+            "position already occupied"
+        );
+    }
+    for r in areas {
+        r.x -= x;
+        r.y -= y;
+    }
     Ok(())
 }
 
 pub enum Capture<'a> {
     Virtual,
-    Mirror(&'a Primary),
-    Extended(&'a Primary),
-}
-
-fn adjacent(
-    (x, y, w, h): (i32, i32, i32, i32),
-    (u, v, s, t): (i32, i32, i32, i32),
-) -> Option<Side> {
-    if y < v + t && v < y + h {
-        if x + w == u {
-            return Some(Side::Left);
-        }
-        if u + s == x {
-            return Some(Side::Right);
-        }
-    }
-    if x < u + s && u < x + w {
-        if y + h == v {
-            return Some(Side::Top);
-        }
-        if v + t == y {
-            return Some(Side::Bottom);
-        }
-    }
-    None
+    Mirror(&'a Output),
 }
 
 pub struct Monitor {
     bus: gio::DBusConnection,
     pub(crate) rd_path: String,
     stream_path: String,
-    physical: Option<(String, Primary)>,
-    placed: Option<Side>,
+    sc_path: String,
+    physical: Vec<(String, Output)>,
+    extra: Option<Variant>,
     pointer_scale: (f64, f64),
     subs: Vec<gio::SignalSubscription>,
     stopped: bool,
@@ -314,7 +356,6 @@ impl Monitor {
         bus: &gio::DBusConnection,
         (width, height, refresh): (u32, u32, f64),
         embed_cursor: bool,
-        position: Option<Side>,
         capture: Capture<'_>,
         on_node: impl Fn(u32) + 'static,
         on_closed: impl Fn() + 'static,
@@ -359,12 +400,12 @@ impl Monitor {
         props.insert_value("cursor-mode", &u32::from(embed_cursor).to_variant());
         let (method, args, pointer_scale) = if let Capture::Mirror(primary) = capture {
             let scale = (
-                f64::from(primary.width) / f64::from(width),
-                f64::from(primary.height) / f64::from(height),
+                f64::from(primary.screen.width) / f64::from(width),
+                f64::from(primary.screen.height) / f64::from(height),
             );
             (
                 "RecordMonitor",
-                Variant::tuple_from_iter([primary.connector.to_variant(), props.end()]),
+                Variant::tuple_from_iter([primary.screen.connector.to_variant(), props.end()]),
                 scale,
             )
         } else {
@@ -383,7 +424,6 @@ impl Monitor {
                 (1.0, 1.0),
             )
         };
-        let placement = position.and_then(|side| Some((side, single_output(bus)?)));
         let stream_path = object_path(&call(
             bus,
             SC_BUS,
@@ -421,49 +461,13 @@ impl Monitor {
         ));
         call(bus, RD_BUS, &rd_path, RD_SESSION, "Start", None, "()")?;
         log::info!("{method} {width}x{height}@{refresh:.2} requested ({stream_path})");
-        // The virtual output exists from Start on. Place it before recording the
-        // primary: Mutter closes a monitor's stream when its origin moves, which
-        // would leave no target for pointer input.
-        let placed =
-            placement.and_then(
-                |(side, original)| match place_new_output(bus, &original, side) {
-                    Ok(()) => Some(side),
-                    Err(e) => {
-                        log::warn!("keeping GNOME's monitor layout: {e}");
-                        None
-                    }
-                },
-            );
-
-        // Absolute pointer input needs a stream path, not a started stream. Only
-        // the virtual monitor has a PipeWire consumer and an encoder.
-        let physical = if let Capture::Extended(primary) = capture {
-            let options = glib::VariantDict::new(None);
-            let args = Variant::tuple_from_iter([primary.connector.to_variant(), options.end()]);
-            match call(
-                bus,
-                SC_BUS,
-                &sc_path,
-                SC_SESSION,
-                "RecordMonitor",
-                Some(&args),
-                "(o)",
-            ) {
-                Ok(reply) => Some((object_path(&reply), primary.clone())),
-                Err(_) => {
-                    log::warn!("physical pointer target unavailable");
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let vm = Monitor {
             bus: bus.clone(),
             rd_path,
             stream_path,
-            physical,
-            placed,
+            sc_path,
+            physical: Vec::new(),
+            extra: None,
             pointer_scale,
             subs,
             stopped: false,
@@ -527,52 +531,97 @@ impl Monitor {
         );
     }
 
-    pub fn physical(&self) -> Option<&Primary> {
-        self.physical.as_ref().map(|(_, p)| p)
-    }
-
-    /// The requested placement, if Mutter accepted it.
-    pub fn placed(&self) -> Option<Side> {
-        self.placed
-    }
-
-    pub fn layout(&self, width: u32, height: u32) -> Option<Side> {
-        let primary = self.physical()?;
-        let monitors = Primary::state(&self.bus).ok()?.child_value(2);
-        if monitors.n_children() != 2 {
-            return None;
+    pub fn identify(
+        &mut self,
+        before: &Snapshot,
+        position: Option<Side>,
+        anchor: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let now = Snapshot::current(&self.bus)?;
+        let extra = now
+            .added(before)
+            .context("cannot identify the new display")?;
+        self.extra = Some(extra.spec());
+        if let Some(side) = position {
+            now.place(&self.bus, before, extra, anchor, side)?;
         }
-        let (mut main, mut other) = (None, None);
-        for m in monitors.iter() {
-            let specs = m.child_value(5);
-            if specs.n_children() != 1 {
-                return None;
-            }
-            let scale = m.child_get::<f64>(2);
-            if !scale.is_finite() || scale < 0.25 {
-                return None;
-            }
-            let rect = |w: u32, h: u32| {
-                (
-                    m.child_get::<i32>(0),
-                    m.child_get::<i32>(1),
-                    (f64::from(w) / scale).round() as i32,
-                    (f64::from(h) / scale).round() as i32,
-                )
-            };
-            if specs.child_value(0).child_get::<String>(0) == primary.connector {
-                main = Some(rect(primary.width, primary.height));
+        Ok(())
+    }
+
+    pub fn has_targets(&self) -> bool {
+        !self.physical.is_empty()
+    }
+
+    /// Mutter closes RecordMonitor streams when a physical output moves.
+    /// Bind them after Start and placement, then replace only stale targets.
+    /// Input uses the object paths without PipeWire consumers or encoders.
+    pub fn refresh_targets(&mut self, state: &Snapshot, multi: bool) {
+        let mut previous = std::mem::take(&mut self.physical);
+        for output in state.physical(multi) {
+            let path = if let Some(index) = previous.iter().position(|(_, old)| {
+                old.spec() == output.spec()
+                    && old.screen.area == output.screen.area
+                    && old.logical.child_value(2) == output.logical.child_value(2)
+                    && old.logical.child_value(3) == output.logical.child_value(3)
+                    && old.mode.child_value(0) == output.mode.child_value(0)
+            }) {
+                previous.swap_remove(index).0
             } else {
-                other = Some(rect(width, height));
-            }
+                let args = Variant::tuple_from_iter([
+                    output.screen.connector.to_variant(),
+                    glib::VariantDict::new(None).end(),
+                ]);
+                match call(
+                    &self.bus,
+                    SC_BUS,
+                    &self.sc_path,
+                    SC_SESSION,
+                    "RecordMonitor",
+                    Some(&args),
+                    "(o)",
+                ) {
+                    Ok(reply) => object_path(&reply),
+                    Err(_) => {
+                        log::warn!("physical pointer target unavailable");
+                        continue;
+                    }
+                }
+            };
+            self.physical.push((path, output.clone()));
         }
-        adjacent(main?, other?)
     }
 
-    pub fn primary_motion(&self, x: f64, y: f64) {
-        if let Some((path, primary)) = &self.physical
-            && (0.0..f64::from(primary.width)).contains(&x)
-            && (0.0..f64::from(primary.height)).contains(&y)
+    pub fn layout(&self, state: &Snapshot) -> Option<Desktop> {
+        let extra = self.extra.as_ref()?;
+        let view = state
+            .outputs
+            .iter()
+            .find(|o| o.spec() == *extra)?
+            .screen
+            .area;
+        let screens = self
+            .physical
+            .iter()
+            .map(|(_, o)| o.screen.clone())
+            .collect();
+        let desktop = Desktop { view, screens };
+        desktop.valid().then_some(desktop)
+    }
+
+    pub fn primary(&self) -> Option<&Screen> {
+        self.physical
+            .iter()
+            .find(|(_, o)| o.screen.primary)
+            .map(|(_, o)| &o.screen)
+    }
+
+    pub fn physical_motion(&self, monitor: Option<&str>, x: f64, y: f64) {
+        if let Some((path, output)) = self
+            .physical
+            .iter()
+            .find(|(_, o)| monitor.map_or(o.screen.primary, |n| o.screen.connector == n))
+            && (0.0..f64::from(output.screen.width)).contains(&x)
+            && (0.0..f64::from(output.screen.height)).contains(&y)
         {
             self.notify(
                 "NotifyPointerMotionAbsolute",
@@ -621,42 +670,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn placing_a_second_monitor_maps_the_return_edge() {
-        let (main, extra) = ((1920, 1080), (1280, 720));
-        for (side, back) in [
-            (Side::Left, Side::Right),
-            (Side::Right, Side::Left),
-            (Side::Top, Side::Bottom),
-            (Side::Bottom, Side::Top),
-        ] {
-            let [(x, y), (u, v)] = origins(side, main, extra);
-            assert_eq!(
-                adjacent((x, y, main.0, main.1), (u, v, extra.0, extra.1)),
-                Some(back)
-            );
+    fn placement_preserves_offsets_and_rejects_occupied_space() {
+        let main = Rect {
+            x: 0,
+            y: 120,
+            w: 1920,
+            h: 1080,
+        };
+        let other = Rect {
+            x: 1920,
+            y: 0,
+            w: 900,
+            h: 1600,
+        };
+        for side in [Side::Left, Side::Top, Side::Bottom, Side::Right] {
+            let mut areas = [main, other, beside(main, main, side)];
+            if side == Side::Right {
+                assert!(normalize(&mut areas).is_err());
+            } else {
+                normalize(&mut areas).unwrap();
+                assert_eq!(areas[2].adjacent_to(areas[0]), Some(side));
+                assert_eq!(areas[1].x - areas[0].x, 1920);
+                assert_eq!(areas[0].y - areas[1].y, 120);
+            }
         }
+        assert_eq!(beside(other, main, Side::Right).x, 2820);
+        assert_eq!(
+            Rect {
+                x: 1920,
+                y: 1200,
+                ..main
+            }
+            .adjacent_to(main),
+            None
+        );
     }
 
     #[test]
-    fn layout_uses_touching_edges() {
-        let local = (0, 0, 1280, 720);
-        assert_eq!(adjacent((-1920, -200, 1920, 1080), local), Some(Side::Left));
-        assert_eq!(adjacent((1280, 42, 1200, 700), local), Some(Side::Right));
-        assert_eq!(adjacent((0, -600, 900, 600), local), Some(Side::Top));
-        assert_eq!(adjacent((12, 720, 800, 600), local), Some(Side::Bottom));
-        assert_eq!(adjacent((1280, 720, 1200, 700), local), None);
-        assert_eq!(adjacent(local, local), None);
-    }
-    #[test]
     fn mirror_preserves_aspect_ratio_and_never_upscales() {
-        let primary = Primary {
-            connector: "test".into(),
-            width: 1920,
-            height: 1080,
-            refresh: 60.0,
+        let output = Output {
+            screen: Screen {
+                connector: "test".into(),
+                area: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                },
+                width: 1920,
+                height: 1080,
+                primary: true,
+            },
+            refresh: 60.,
+            logical: ().to_variant(),
+            mode: ().to_variant(),
+            properties: ().to_variant(),
         };
-        assert_eq!(primary.fit(1280, 800), (1280, 720, 60.0));
-        assert_eq!(primary.fit(3840, 2160), (1920, 1080, 60.0));
-        assert_eq!(primary.fit(800, 600), (800, 450, 60.0));
+        assert_eq!(output.fit(1280, 800), (1280, 720, 60.0));
+        assert_eq!(output.fit(3840, 2160), (1920, 1080, 60.0));
+        assert_eq!(output.fit(800, 600), (800, 450, 60.0));
     }
 }

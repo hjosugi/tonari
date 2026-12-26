@@ -4,7 +4,10 @@
 //! has input focus, keys and clicks go to the remote machine, system
 //! shortcuts included. The server can composite the actual desktop cursor.
 //! Keep a local fallback for older servers and high-latency connections.
+mod displays;
+pub use displays::{Selection, selector};
 mod edge;
+mod edge_geometry;
 mod settings;
 
 use std::cell::RefCell;
@@ -38,6 +41,10 @@ pub enum CursorMode {
 // defaults there would reset live settings or silently restore input.
 #[derive(serde::Serialize, serde::Deserialize, Default, PartialEq)]
 pub struct ViewUpdate {
+    #[serde(default)]
+    pub selection: Option<Selection>,
+    #[serde(default)]
+    pub relative_to: Option<String>,
     pub position: Option<crate::proto::Side>,
     pub monitor: Option<u32>,
     pub size: Option<(u32, u32)>,
@@ -54,6 +61,12 @@ pub struct ViewUpdate {
 impl ViewUpdate {
     fn apply(&self, c: &Client) -> ConnectOptions {
         let mut next = c.opts.clone();
+        if let Some(selection) = &self.selection {
+            next.selection = selection.clone();
+        }
+        if let Some(name) = &self.relative_to {
+            next.relative_to = (name != "primary").then(|| name.clone());
+        }
         next.position = self.position.or(next.position);
         next.monitor = self.monitor.unwrap_or(next.monitor);
         next.size = self.size.or(next.size);
@@ -85,6 +98,8 @@ impl CursorMode {
 
 #[derive(Clone)]
 pub struct ConnectOptions {
+    pub selection: Selection,
+    pub relative_to: Option<String>,
     pub position: Option<crate::proto::Side>,
     pub repair: bool,
     pub adaptive: bool,
@@ -143,6 +158,10 @@ struct Paste {
 }
 
 struct Client {
+    parent: Option<Weak<RefCell<Client>>>,
+    children: Vec<Shared>,
+    other_selection: Option<Selection>,
+    screens: Vec<crate::proto::Screen>,
     opts: ConnectOptions,
     host_ip: IpAddr,
     request: (u32, u32, f64),
@@ -178,7 +197,8 @@ struct Client {
     supports_repair: bool,
     key_exchange: String,
     layout: Option<edge::Target>,
-    edge_running: Option<(edge::Target, crate::proto::Side, bool)>,
+    edge_running: Option<edge::Plan>,
+    edge_updates: Option<async_channel::Sender<edge::Plan>>,
     quitting: bool,
     retry_delay: Duration,
     retry: Option<glib::SourceId>,
@@ -192,7 +212,7 @@ fn local_mode(opts: &ConnectOptions) -> (u32, u32, f64, Option<gdk::Monitor>) {
     let display = gdk::Display::default().expect("no display");
     let monitors = display.monitors();
     let monitor = monitors
-        .item(opts.monitor)
+        .item(opts.local_index())
         // A saved index can outlive a docking station.
         .or_else(|| monitors.item(0))
         .and_then(|o| o.downcast::<gdk::Monitor>().ok());
@@ -255,12 +275,25 @@ pub fn run(
     }
     // A second invocation for the same peer can change capture mode without
     // spawning a competing client. Never retarget an active input session.
-    let mode = if !explicit_mode && update != ViewUpdate::default() {
+    let mode = if !explicit_mode && (update != ViewUpdate::default() || opts.view_only) {
         "keep"
     } else if opts.mirror {
         "mirror"
     } else {
         "extend"
+    };
+    // Older instances would ignore selection fields and show the primary.
+    // Use a distinct command that they reject before changing mode.
+    let mode = if update.selection.as_ref().is_some_and(|s| !s.0.is_empty())
+        || update.relative_to.is_some()
+    {
+        if opts.mirror {
+            "mirror-selected"
+        } else {
+            "extend-selected"
+        }
+    } else {
+        mode
     };
     let view_only = opts.view_only;
     let endpoint = format!("{}:{}", opts.host, opts.port);
@@ -269,7 +302,7 @@ pub fn run(
         let args = cmd.arguments();
         if !(3..=5).contains(&args.len())
             || args[1] != expected.as_str()
-            || !matches!(args[2].to_str(), Some("mirror" | "extend" | "keep"))
+            || !matches!(args[2].to_str(), Some("mirror" | "extend" | "keep" | "mirror-selected" | "extend-selected"))
             || (args.len() >= 4 && !matches!(args[3].to_str(), Some("view" | "keep")))
         {
             return glib::ExitCode::FAILURE;
@@ -278,7 +311,7 @@ pub fn run(
             let mirror = if args[2] == "keep" {
                 c.borrow().opts.mirror
             } else {
-                args[2] == "mirror"
+                args[2] == "mirror" || args[2] == "mirror-selected"
             };
             // A second invocation can restrict input, never restore it silently.
             let view = args.len() >= 4 && args[3] == "view" && !c.borrow().opts.view_only;
@@ -290,8 +323,7 @@ pub fn run(
                     return glib::ExitCode::FAILURE;
                 };
                 let mut next = update.apply(&c.borrow());
-                if mirror
-                    && !next.mirror
+                if (mirror || !next.selection.0.is_empty())
                     && c.borrow()
                         .link
                         .as_ref()
@@ -301,12 +333,26 @@ pub fn run(
                     return glib::ExitCode::FAILURE;
                 }
                 let monitors = gdk::Display::default().map_or(0, |d| d.monitors().n_items());
-                if update.monitor.is_some_and(|m| m >= monitors) {
+                if update.monitor.is_some_and(|m| m >= monitors)
+                    || update.selection.as_ref().is_some_and(|s| s.0.iter().any(|v| v.local.is_some_and(|m| m >= monitors))) {
                     c.borrow()
                         .notice("指定した手元の画面がありません。番号は 0 から数えます");
                     return glib::ExitCode::FAILURE;
                 }
                 next.mirror = mirror;
+                if c.borrow().receiver.is_some() && (update.selection.is_some() || update.relative_to.is_some()) {
+                    let client = c.borrow();
+                    let screens = &client.screens;
+                    if next.selection.pin(screens).is_err()
+                        || next.selection.0.iter().any(|v| crate::link::resolve(screens, &v.source).is_none())
+                        || (!mirror && next.relative_to.as_ref().is_some_and(|s| crate::link::resolve(screens,s).is_none())) {
+                        client.notice("指定した画面を使えません。接続先の画面一覧と共有設定を確認してください");
+                        return glib::ExitCode::FAILURE;
+                    }
+                    if !mirror {
+                        next.relative_to = next.relative_to.as_deref().and_then(|s| crate::link::resolve(screens,s));
+                    }
+                }
                 next.view_only |= view;
                 let window = c.borrow().window.clone();
                 settings::apply_options(c, next);
@@ -319,11 +365,10 @@ pub fn run(
             if view {
                 c.borrow_mut().set_view_only(true);
             }
-            if c.borrow().link.is_none() && c.borrow().retry.is_none() {
-                c.borrow_mut().opts.mirror = mirror;
-                Client::restart(c);
-            } else if c.borrow().opts.mirror == mirror {
-                if view {
+            if c.borrow().opts.mirror == mirror {
+                if c.borrow().link.is_none() && c.borrow().retry.is_none() {
+                    Client::restart(c);
+                } else if view {
                     let window = c.borrow().window.clone();
                     window.present();
                 } else {
@@ -333,7 +378,7 @@ pub fn run(
                 Client::switch_mode(c, mirror);
             }
         } else {
-            let c = Client::build(app, opts.clone(), host_ip, client_id.clone());
+            let c = Client::build(app, opts.clone(), host_ip, client_id.clone(), None);
             *state.borrow_mut() = Some(c);
         }
         glib::ExitCode::SUCCESS
@@ -360,6 +405,7 @@ impl Client {
         opts: ConnectOptions,
         host_ip: IpAddr,
         client_id: String,
+        parent: Option<Weak<RefCell<Client>>>,
     ) -> Shared {
         let display = gdk::Display::default().expect("no display");
         let css = gtk4::CssProvider::new();
@@ -428,6 +474,10 @@ impl Client {
 
         let client = Rc::new_cyclic(|weak| {
             RefCell::new(Client {
+                parent,
+                screens: Vec::new(),
+                children: Vec::new(),
+                other_selection: None,
                 opts: opts.clone(),
                 host_ip,
                 request: (w, h, hz),
@@ -463,6 +513,7 @@ impl Client {
                 key_exchange: String::new(),
                 layout: None,
                 edge_running: None,
+                edge_updates: None,
                 hidden: false,
                 quitting: false,
                 retry_delay: Duration::from_millis(500),
@@ -565,6 +616,18 @@ impl Client {
             window.connect_close_request(move |_| {
                 if let Some(c) = weak.upgrade() {
                     Client::quit(&c);
+                    if let Some(parent) = c.borrow().parent.as_ref().and_then(Weak::upgrade) {
+                        let mut owner = parent.borrow_mut();
+                        if let Some(i) = owner
+                            .children
+                            .iter()
+                            .position(|child| Rc::ptr_eq(child, &c))
+                        {
+                            owner.children.remove(i);
+                            let index = i + usize::from(owner.opts.mirror);
+                            owner.opts.selection.0.remove(index);
+                        }
+                    }
                 }
                 glib::Propagation::Proceed
             });
@@ -614,6 +677,8 @@ impl Client {
         )));
         let weak = c.weak.clone();
         let hello = Hello {
+            list_only: false,
+            monitor: c.opts.source(),
             clock: false,
             position: c.opts.position.filter(|_| !c.opts.mirror),
             hide_cursor: c.opts.cursor == CursorMode::Local,
@@ -667,6 +732,7 @@ impl Client {
 
     fn on_link(this: &Shared, ev: LinkEvent) {
         match ev {
+            LinkEvent::Screens(screens) => this.borrow_mut().update_screens(screens),
             LinkEvent::Ready {
                 max_kbps,
                 position,
@@ -757,6 +823,7 @@ impl Client {
                 c.clipboard = clipboard;
                 c.supports_input_only = input_only;
                 c.layout = mirror.then_some(edge::Target {
+                    desktop: None,
                     side: None,
                     width,
                     height,
@@ -768,7 +835,7 @@ impl Client {
                 c.set_status(None);
                 if !mirror && c.opts.position.is_some() && c.opts.position != position {
                     c.notice(
-                        "配置を変更できません。接続先の allow_position と画面数を確認してください",
+                        "配置を変更できません。接続先の allow_position と空き位置を確認してください",
                     );
                 }
                 if cursor && c.opts.cursor == CursorMode::Local {
@@ -781,6 +848,8 @@ impl Client {
                 if c.hidden {
                     c.send(&Msg::Pause);
                 }
+                drop(c);
+                Self::sync_extras(this);
             }
             LinkEvent::RoundTrip(ms, _) => {
                 let mut c = this.borrow_mut();
@@ -789,11 +858,12 @@ impl Client {
                 }
                 c.round_trips.push_back(ms);
             }
-            LinkEvent::Layout(side, width, height) => {
+            LinkEvent::Layout(side, width, height, desktop) => {
                 let mut c = this.borrow_mut();
                 if c.receiver.is_some() && !c.opts.mirror && c.opts.edge {
                     c.layout = ((64..=16384).contains(&width) && (64..=16384).contains(&height))
                         .then_some(edge::Target {
+                            desktop,
                             side,
                             width,
                             height,
@@ -913,6 +983,9 @@ impl Client {
     }
 
     fn set_view_only(&mut self, enabled: bool) {
+        for child in &self.children {
+            child.borrow_mut().set_view_only(enabled);
+        }
         self.opts.view_only = enabled;
         self.view_indicator.set_visible(enabled);
         self.sync_edge();
@@ -1217,12 +1290,14 @@ impl Client {
                     window.fullscreen();
                 }
             }
+            Hotkey::Mirror if this.borrow().parent.is_some() => settings::show(&Self::owner(this)),
             Hotkey::Mirror => {
                 let mirror = !this.borrow().opts.mirror;
                 Self::switch_mode(this, mirror);
             }
             Hotkey::ViewOnly => {
-                let mut c = this.borrow_mut();
+                let owner = Self::owner(this);
+                let mut c = owner.borrow_mut();
                 let enabled = !c.opts.view_only;
                 c.set_view_only(enabled);
                 if !enabled {
@@ -1248,8 +1323,19 @@ impl Client {
                 .notice("接続先を更新し、[server] の allow_mirror を true にしてください");
             return;
         }
-        this.borrow_mut().opts.mirror = mirror;
-        Self::restart(this);
+        // A round trip through Ctrl+Alt+Shift+M must restore each set of
+        // connectors, including a mixed extension + mirrors configuration.
+        let mut next = this.borrow().opts.clone();
+        let previous = next.selection.clone();
+        if let Some(saved) = this.borrow_mut().other_selection.take() {
+            next.selection = saved;
+        } else if !mirror {
+            next.selection = Selection::default();
+        }
+        next.mirror = mirror;
+        next.windowed = !this.borrow().window.is_fullscreen();
+        settings::apply_options(this, next);
+        this.borrow_mut().other_selection = Some(previous);
     }
 
     fn restart(this: &Shared) {
@@ -1282,6 +1368,7 @@ impl Client {
     }
 
     fn quit(this: &Shared) {
+        Self::close_extras(this);
         let (link, retry) = {
             let mut c = this.borrow_mut();
             c.quitting = true;

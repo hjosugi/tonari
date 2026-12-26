@@ -40,6 +40,94 @@ impl Side {
     }
 }
 
+/// Half-open logical coordinates, before converting to stream pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub fn valid(self) -> bool {
+        (1..=65536).contains(&self.w)
+            && (1..=65536).contains(&self.h)
+            && self.x.unsigned_abs() <= 1_000_000
+            && self.y.unsigned_abs() <= 1_000_000
+    }
+
+    pub fn overlaps(self, b: Self) -> bool {
+        self.x < b.x + b.w && b.x < self.x + self.w && self.y < b.y + b.h && b.y < self.y + self.h
+    }
+
+    pub fn adjacent_to(self, other: Self) -> Option<Side> {
+        if self.y < other.y + other.h && other.y < self.y + self.h {
+            if self.x + self.w == other.x {
+                return Some(Side::Left);
+            }
+            if other.x + other.w == self.x {
+                return Some(Side::Right);
+            }
+        }
+        if self.x < other.x + other.w && other.x < self.x + self.w {
+            if self.y + self.h == other.y {
+                return Some(Side::Top);
+            }
+            if other.y + other.h == self.y {
+                return Some(Side::Bottom);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Screen {
+    pub connector: String,
+    pub area: Rect,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+pub fn valid_connector(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+pub fn valid_screens(screens: &[Screen]) -> bool {
+    screens.len() <= 64
+        && screens.iter().enumerate().all(|(i, s)| {
+            valid_connector(&s.connector)
+                && s.area.valid()
+                && (1..=65536).contains(&s.width)
+                && (1..=65536).contains(&s.height)
+                && !screens[..i].iter().any(|t| {
+                    t.connector == s.connector
+                        || t.area.overlaps(s.area)
+                        || (s.primary && t.primary)
+                })
+        })
+}
+
+/// The new virtual output and the physical outputs that accept input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Desktop {
+    pub view: Rect,
+    pub screens: Vec<Screen>,
+}
+
+impl Desktop {
+    pub fn valid(&self) -> bool {
+        self.view.valid()
+            && valid_screens(&self.screens)
+            && self.screens.iter().all(|s| !s.area.overlaps(self.view))
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "t")]
 pub enum Msg {
@@ -59,6 +147,9 @@ pub enum Msg {
         hide_cursor: bool,
         #[serde(default)]
         position: Option<Side>,
+        /// Exact connector requested for a mirror or the origin of an extension.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
         #[serde(default)]
         edge: bool,
         #[serde(default)]
@@ -74,6 +165,8 @@ pub enum Msg {
     /// Position on the explicitly permitted physical monitor during extension.
     #[serde(rename = "primary-motion")]
     PrimaryMotion { x: f64, y: f64 },
+    #[serde(rename = "screen-motion")]
+    ScreenMotion { monitor: String, x: f64, y: f64 },
     /// Pointer button, evdev code.
     #[serde(rename = "b")]
     Button { b: u32, p: bool },
@@ -120,12 +213,17 @@ pub enum Msg {
         udp: u16,
         #[serde(default)]
         allow_mirror: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screens: Option<Vec<Screen>>,
     },
     #[serde(rename = "ready")]
     Ready {
         codec: String,
         #[serde(default)]
         position: Option<Side>,
+        /// Exact connector requested for a mirror or the origin of an extension.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
         w: u32,
         h: u32,
         #[serde(default)]
@@ -148,7 +246,11 @@ pub enum Msg {
         side: Option<Side>,
         width: u32,
         height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desktop: Option<Desktop>,
     },
+    #[serde(rename = "screens")]
+    Screens { screens: Vec<Screen> },
     #[serde(rename = "clip-focus")]
     ClipboardFocus { active: bool },
     #[serde(rename = "clip")]
@@ -221,16 +323,25 @@ impl LineReader {
     }
 }
 
+impl Msg {
+    pub fn motion_target(&self) -> Option<&str> {
+        match self {
+            Self::Motion { .. } => Some(""),
+            Self::PrimaryMotion { .. } => Some(":primary"),
+            Self::ScreenMotion { monitor, .. } if valid_connector(monitor) => Some(monitor),
+            _ => None,
+        }
+    }
+}
+
 /// Collapse runs of consecutive pointer motions into their last one. Motions
 /// separated by a click or key keep their order.
 pub fn coalesce_motion(msgs: Vec<Msg>) -> Vec<Msg> {
     let mut out: Vec<Msg> = Vec::with_capacity(msgs.len());
     for msg in msgs {
-        if matches!(
-            (&msg, out.last()),
-            (Msg::Motion { .. }, Some(Msg::Motion { .. }))
-                | (Msg::PrimaryMotion { .. }, Some(Msg::PrimaryMotion { .. }))
-        ) {
+        if let Some(target) = msg.motion_target()
+            && out.last().and_then(Msg::motion_target) == Some(target)
+        {
             *out.last_mut().unwrap() = msg;
         } else {
             out.push(msg);
@@ -374,6 +485,7 @@ mod tests {
                 id: "abc".into(),
                 hide_cursor: true,
                 position: Some(Side::Right),
+                monitor: Some("DP-1".into()),
                 edge: true,
                 repair: true,
                 fec: true,
@@ -403,6 +515,7 @@ mod tests {
             Msg::Ready {
                 codec: "h264".into(),
                 position: None,
+                monitor: None,
                 clipboard: true,
                 cursor: true,
                 input_only: true,
@@ -480,6 +593,7 @@ mod tests {
                 id: String::new(),
                 hide_cursor: false,
                 position: None,
+                monitor: None,
                 edge: false,
                 repair: false,
                 fec: false,
@@ -499,6 +613,66 @@ mod tests {
             coalesce_motion(vec![m(1.), p(2.), p(3.), m(4.)]),
             vec![m(1.), p(3.), m(4.)]
         );
+    }
+
+    #[test]
+    fn separate_motion_streams_for_every_monitor() {
+        let at = |s: &str, x: f64| Msg::ScreenMotion {
+            monitor: s.into(),
+            x,
+            y: 1.,
+        };
+        assert_eq!(
+            coalesce_motion(vec![
+                at("DP-1", 1.),
+                at("DP-1", 2.),
+                at("DP-2", 3.),
+                at("DP-1", 4.)
+            ]),
+            vec![at("DP-1", 2.), at("DP-2", 3.), at("DP-1", 4.)]
+        );
+    }
+
+    #[test]
+    fn old_layout_and_invalid_desktops() {
+        let mut reader = LineReader::default();
+        let got = reader
+            .feed(b"{\"t\":\"layout\",\"side\":\"left\",\"width\":800,\"height\":600}\n")
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![Msg::Layout {
+                side: Some(Side::Left),
+                width: 800,
+                height: 600,
+                desktop: None
+            }]
+        );
+        let view = Rect {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+        };
+        let screen = Screen {
+            connector: "DP-1".into(),
+            area: Rect { x: -800, ..view },
+            width: 1600,
+            height: 1200,
+            primary: true,
+        };
+        let mut d = Desktop {
+            view,
+            screens: vec![screen.clone()],
+        };
+        assert!(d.valid());
+        d.screens[0].area.x = -799;
+        assert!(!d.valid());
+        d.screens[0].area.x = i32::MAX;
+        assert!(!d.valid());
+        d.screens[0].area.x = -800;
+        d.screens.push(screen);
+        assert!(!d.valid());
     }
 
     #[test]

@@ -77,6 +77,8 @@ impl Config {
                         | "refresh"
                         | "monitor"
                         | "position"
+                        | "relative_to"
+                        | "mirror_monitors"
                         | "cursor"
                         | "mirror"
                         | "windowed"
@@ -188,6 +190,10 @@ mod tests {
         c.merge_view("[client]\nrefresh=auto\nmonitor=1\ncursor=local");
         assert_eq!(c.get("client", "refresh"), Some("auto"));
         assert_eq!(c.get("client", "monitor"), Some("1"));
+        c.merge_view("[client]\nmirror_monitors=DP-1@0,HDMI-1@1\nrelative_to=DP-1\n[server]\nallow_displays=true");
+        assert_eq!(c.get("client", "mirror_monitors"), Some("DP-1@0,HDMI-1@1"));
+        assert_eq!(c.get("client", "relative_to"), Some("DP-1"));
+        assert_eq!(c.get("server", "allow_displays"), None);
         assert_eq!(c.get("client", "cursor"), Some("local"));
         c.merge_view("[client]\nsize=auto\nreconnect=false\nrepair=false\nadaptive_bitrate=false\nmax_bitrate=8000\nview_only=true\nprotect_corners=false\nhost=other\n[server]\nclipboard=true\n[peers]\nlocalhost=x");
         assert_eq!(c.get("client", "size"), Some("auto"));
