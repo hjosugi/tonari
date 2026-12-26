@@ -98,7 +98,7 @@ impl Primary {
 
 // Snapshot the single active connector before RecordVirtual. Never infer
 // ownership from the order of displays or from a "Meta-" prefix alone.
-pub fn single_output(bus: &gio::DBusConnection) -> Option<Variant> {
+fn single_output(bus: &gio::DBusConnection) -> Option<Variant> {
     let logical = Primary::state(bus).ok()?.child_value(2);
     if logical.n_children() != 1 {
         return None;
@@ -118,7 +118,7 @@ fn origins(side: Side, main: (i32, i32), extra: (i32, i32)) -> [(i32, i32); 2] {
 
 /// Only change origins, temporarily, at the serial we just inspected. Reject
 /// cloned, leased and multi-output layouts instead of rebuilding them.
-pub fn place_new_output(
+fn place_new_output(
     bus: &gio::DBusConnection,
     original: &Variant,
     side: Side,
@@ -185,6 +185,10 @@ pub fn place_new_output(
             if let Some(value) = current.lookup_value(key, Some(VariantTy::UINT32)) {
                 options.insert_value(key, &value);
             }
+        }
+        // Leaving this out turns underscanning off.
+        if let Some(on) = current.lookup::<bool>("is-underscanning")? {
+            options.insert_value("underscanning", &on.to_variant());
         }
         let monitor =
             Variant::tuple_from_iter([spec.child_value(0), mode.child_value(0), options.end()]);
@@ -269,6 +273,7 @@ pub struct Monitor {
     pub(crate) rd_path: String,
     stream_path: String,
     physical: Option<(String, Primary)>,
+    placed: Option<Side>,
     pointer_scale: (f64, f64),
     subs: Vec<gio::SignalSubscription>,
     stopped: bool,
@@ -309,6 +314,7 @@ impl Monitor {
         bus: &gio::DBusConnection,
         (width, height, refresh): (u32, u32, f64),
         embed_cursor: bool,
+        position: Option<Side>,
         capture: Capture<'_>,
         on_node: impl Fn(u32) + 'static,
         on_closed: impl Fn() + 'static,
@@ -377,6 +383,7 @@ impl Monitor {
                 (1.0, 1.0),
             )
         };
+        let placement = position.and_then(|side| Some((side, single_output(bus)?)));
         let stream_path = object_path(&call(
             bus,
             SC_BUS,
@@ -386,30 +393,6 @@ impl Monitor {
             Some(&args),
             "(o)",
         )?);
-
-        // Absolute pointer input needs a stream path. Only the virtual
-        // monitor has a PipeWire consumer and an encoder in extended mode.
-        let physical = if let Capture::Extended(primary) = capture {
-            let options = glib::VariantDict::new(None);
-            let args = Variant::tuple_from_iter([primary.connector.to_variant(), options.end()]);
-            match call(
-                bus,
-                SC_BUS,
-                &sc_path,
-                SC_SESSION,
-                "RecordMonitor",
-                Some(&args),
-                "(o)",
-            ) {
-                Ok(reply) => Some((object_path(&reply), primary.clone())),
-                Err(_) => {
-                    log::warn!("physical pointer target unavailable");
-                    None
-                }
-            }
-        } else {
-            None
-        };
 
         // GDBus tracks the unique owner of each well-known Mutter name.
         let mut subs = Vec::new();
@@ -438,11 +421,49 @@ impl Monitor {
         ));
         call(bus, RD_BUS, &rd_path, RD_SESSION, "Start", None, "()")?;
         log::info!("{method} {width}x{height}@{refresh:.2} requested ({stream_path})");
+        // The virtual output exists from Start on. Place it before recording the
+        // primary: Mutter closes a monitor's stream when its origin moves, which
+        // would leave no target for pointer input.
+        let placed =
+            placement.and_then(
+                |(side, original)| match place_new_output(bus, &original, side) {
+                    Ok(()) => Some(side),
+                    Err(e) => {
+                        log::warn!("keeping GNOME's monitor layout: {e}");
+                        None
+                    }
+                },
+            );
+
+        // Absolute pointer input needs a stream path, not a started stream. Only
+        // the virtual monitor has a PipeWire consumer and an encoder.
+        let physical = if let Capture::Extended(primary) = capture {
+            let options = glib::VariantDict::new(None);
+            let args = Variant::tuple_from_iter([primary.connector.to_variant(), options.end()]);
+            match call(
+                bus,
+                SC_BUS,
+                &sc_path,
+                SC_SESSION,
+                "RecordMonitor",
+                Some(&args),
+                "(o)",
+            ) {
+                Ok(reply) => Some((object_path(&reply), primary.clone())),
+                Err(_) => {
+                    log::warn!("physical pointer target unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let vm = Monitor {
             bus: bus.clone(),
             rd_path,
             stream_path,
             physical,
+            placed,
             pointer_scale,
             subs,
             stopped: false,
@@ -508,6 +529,11 @@ impl Monitor {
 
     pub fn physical(&self) -> Option<&Primary> {
         self.physical.as_ref().map(|(_, p)| p)
+    }
+
+    /// The requested placement, if Mutter accepted it.
+    pub fn placed(&self) -> Option<Side> {
+        self.placed
     }
 
     pub fn layout(&self, width: u32, height: u32) -> Option<Side> {

@@ -264,8 +264,8 @@ monitor. Arrange it in the server's display settings like any other monitor.
 
 After a click in the video, GNOME may ask for permission to forward system
 shortcuts. Allow it to send Super and Alt+Tab across, or start with
-`--no-grab`. `tonari toggle` (or starting `tonari connect` again) shows or
-hides a running window, handy for a global shortcut.
+`--no-grab`. `tonari toggle` (or starting `tonari connect` again without
+display options) shows or hides a running window, handy for a global shortcut.
 
 ### Move to the adjacent PC
 

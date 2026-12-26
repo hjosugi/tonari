@@ -121,6 +121,9 @@ enum Activity {
 
 struct Display {
     mirror: bool,
+    /// The placement the viewer asked for, which may not have been possible.
+    /// Reuse compares requests: a refused placement must not recreate the
+    /// monitor on every reconnect.
     position: Option<proto::Side>,
     embed_cursor: bool,
     keys: PressedSet,
@@ -772,12 +775,11 @@ impl Server {
         } else {
             Capture::Virtual
         };
-        let placement =
-            position.zip(position.and_then(|_| crate::mutter::single_output(&self.bus)));
         let vm = Monitor::start(
             &self.bus,
             (w, h, hz),
             embed_cursor,
+            position,
             capture,
             move |node| {
                 let w = w1.clone();
@@ -805,15 +807,6 @@ impl Server {
         );
         match vm {
             Ok(vm) => {
-                let position = placement.and_then(|(side, original)| {
-                    match crate::mutter::place_new_output(&self.bus, &original, side) {
-                        Ok(()) => Some(side),
-                        Err(e) => {
-                            log::warn!("keeping GNOME's monitor layout: {e}");
-                            None
-                        }
-                    }
-                });
                 let event = if primary.is_some() {
                     Event::MirrorStart
                 } else {
@@ -889,6 +882,8 @@ impl Server {
             let pipeline = gst::parse::launch(&desc)?
                 .downcast::<gst::Pipeline>()
                 .map_err(|_| anyhow::anyhow!("not a pipeline"))?;
+            // pipewiresrc only has a provide-clock property since PipeWire 1.6.
+            pipeline.use_clock(Some(&gst::SystemClock::obtain()));
             let sink = pipeline
                 .by_name("sink")
                 .ok_or_else(|| anyhow::anyhow!("no sink"))?;
@@ -1011,7 +1006,7 @@ impl Server {
         }
         conn.sent_ready = true;
         conn.send(&Msg::Ready {
-            position: d.position,
+            position: d.vm.as_ref().and_then(Monitor::placed),
             max_kbps: if self.opts.adaptive_bitrate
                 && d.enc.as_ref().is_some_and(|e| {
                     e.find_property("bitrate")

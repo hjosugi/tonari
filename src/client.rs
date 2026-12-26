@@ -193,6 +193,8 @@ fn local_mode(opts: &ConnectOptions) -> (u32, u32, f64, Option<gdk::Monitor>) {
     let monitors = display.monitors();
     let monitor = monitors
         .item(opts.monitor)
+        // A saved index can outlive a docking station.
+        .or_else(|| monitors.item(0))
         .and_then(|o| o.downcast::<gdk::Monitor>().ok());
     let (mut w, mut h, mut hz) = (1920, 1080, 60.0);
     if let Some(m) = &monitor {
@@ -298,6 +300,12 @@ pub fn run(
                     c.borrow().notice("接続先がミラー共有を許可していません");
                     return glib::ExitCode::FAILURE;
                 }
+                let monitors = gdk::Display::default().map_or(0, |d| d.monitors().n_items());
+                if update.monitor.is_some_and(|m| m >= monitors) {
+                    c.borrow()
+                        .notice("指定した手元の画面がありません。番号は 0 から数えます");
+                    return glib::ExitCode::FAILURE;
+                }
                 next.mirror = mirror;
                 next.view_only |= view;
                 let window = c.borrow().window.clone();
@@ -341,7 +349,7 @@ pub fn run(
     }
     anyhow::ensure!(
         app.run_with_args(&args) == glib::ExitCode::SUCCESS,
-        "close the other tonari window before connecting to a different host"
+        "the open tonari window refused this: see its message, or close it to connect to a different host"
     );
     Ok(())
 }

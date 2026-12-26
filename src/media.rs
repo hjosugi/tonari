@@ -5,9 +5,9 @@
 //! - sender: pipewiresrc takes mutter's DMA-BUFs (no valve: a valve sends
 //!   RECONFIGURE upstream on every toggle and pipewiresrc answers that by
 //!   reconnecting the stream, losing the frame it resends while the screen is
-//!   static; pausing drops buffers in a pad probe instead). Use the system
-//!   clock: Mutter can pause and replace the PipeWire buffers during monitor
-//!   layout changes, stalling a pipeline driven by the stream's clock.
+//!   static; pausing drops buffers in a pad probe instead). The server puts
+//!   the pipeline on the system clock: Mutter can pause and replace the PipeWire
+//!   buffers during monitor layout changes, stalling one on the stream's clock.
 //!   vapostproc converts to NV12
 //!   on the GPU; the VA-API encoder uses no B-frames, one reference
 //!   frame and a small coded picture buffer, so each frame leaves as soon as
@@ -261,7 +261,7 @@ pub fn sender_description(node_id: u32, s: &SenderSettings) -> String {
         ""
     };
     format!(
-        "pipewiresrc name=src path={node_id} provide-clock=false do-timestamp=true keepalive-time={keepalive} \
+        "pipewiresrc name=src path={node_id} do-timestamp=true keepalive-time={keepalive} \
          ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
          ! vapostproc \
          ! video/x-raw(memory:VAMemory),format=NV12{scale} \
@@ -415,7 +415,6 @@ mod tests {
         );
         for needle in [
             "path=42",
-            "provide-clock=false",
             "max-size-buffers=1",
             "leaky=downstream",
             "b-frames=0",

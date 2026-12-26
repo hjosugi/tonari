@@ -493,15 +493,23 @@ pub(super) fn apply_options(this: &Shared, next: super::ConnectOptions) {
     let opts = this.borrow().opts.clone();
     let parent = this.borrow().window.clone();
     let full = !next.windowed;
-    let restart = (w, h) != (previous.0, previous.1)
+    // Compare modes only if their settings changed. Docking or a new local
+    // resolution must not recreate the remote monitor on an unrelated change.
+    let mode_changed =
+        (next.size, next.refresh, next.monitor) != (opts.size, opts.refresh, opts.monitor);
+    let restart = (mode_changed && (w, h) != (previous.0, previous.1))
         || next.mirror != opts.mirror
         || (next.cursor == CursorMode::Local) != (opts.cursor == CursorMode::Local)
         || (!next.mirror
-            && (next.edge != opts.edge || next.position != opts.position || hz != previous.2));
+            && (next.edge != opts.edge
+                || next.position != opts.position
+                || (mode_changed && hz != previous.2)));
     let move_fullscreen = full && next.monitor != opts.monitor;
     {
         let mut c = this.borrow_mut();
-        c.request = (w, h, hz);
+        if mode_changed || restart {
+            c.request = (w, h, hz);
+        }
         c.stats.set_visible(next.stats);
         c.set_cursor_hidden(false);
         c.opts = next;
