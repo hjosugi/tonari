@@ -380,6 +380,28 @@ def multi_display():
     server.wait(timeout=6)
 
 
+def inactive_anchor(host, client):
+    # A saved anchor may be unplugged while placement and manual edge
+    # switching are off. It must become required again for explicit placement.
+    cfg = work/f"{client.role}/tonari/view-127.0.0.1-{port}.ini"
+    cfg.write_text("[client]\nrelative_to = DP-unplugged\nposition = auto\n")
+    args = [binary, "connect", "127.0.0.1", "--port", port, "--extend", "--no-edge", "--no-grab"]
+    viewer = launch(args, client.env, "unplugged.log")
+    log = work/"unplugged.log"
+    wait_for(lambda: "display caps:" in log.read_text() or "monitor unavailable" in log.read_text(), timeout=30)
+    assert "display caps:" in log.read_text(), log.read_text()[-180:]
+    sp.run(args, env=client.env, check=True, timeout=10)
+    denied = sp.run([*args, "--position", "left"], env=client.env,
+                    capture_output=True, text=True, timeout=10)
+    assert denied.returncode > 0 and "window refused" in denied.stderr, denied.stderr
+    assert len(host.monitors()) == 2 and "link closed:" not in log.read_text()
+    viewer.terminate()
+    assert viewer.wait(timeout=8) == 0
+    wait_for(lambda: len(host.monitors()) == 1)
+    cfg.unlink()
+    print("unplugged placement anchor ignored only when unused OK", flush=True)
+
+
 def single_display():
     host, client = Desktop("host"), Desktop("client")
     (work/"host/tonari/config").write_text(f"[server]\nclients = {client.pin}\n")
@@ -388,6 +410,7 @@ def single_display():
             "--port", port, "--allow", "127.0.0.1"]
     server = launch([*args, "--allow-position"], host.env, "server.log")
     wait_for(lambda: "listening on" in (work/"server.log").read_text())
+    inactive_anchor(host, client)
     extension(host, client)
     launch([binary.parent/"examples/input-logger", work/"input.log"], host.env, "logger.log")
     wait_for(lambda: (work/"input.log").exists())

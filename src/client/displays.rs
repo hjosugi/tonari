@@ -92,11 +92,19 @@ impl Selection {
 }
 
 impl ConnectOptions {
+    // Keep an unplugged anchor in the preferences, but do not require it
+    // for an automatically placed extension or automatic edge detection.
+    pub(super) fn active_anchor(&self) -> Option<&str> {
+        self.relative_to.as_deref().filter(|_| {
+            !self.mirror && (self.position.is_some() || (self.edge && self.side.is_some()))
+        })
+    }
+
     pub(super) fn source(&self) -> Option<String> {
         if self.mirror {
             self.selection.0.first().map(|v| v.source.clone())
         } else {
-            self.relative_to.clone()
+            self.active_anchor().map(str::to_owned)
         }
     }
 

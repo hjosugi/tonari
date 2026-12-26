@@ -110,7 +110,7 @@ impl ViewUpdate {
             let name = |s: &str| crate::link::resolve(&c.screens, s);
             let mut known = next.selection.pin(&c.screens).is_ok()
                 && next.selection.0.iter().all(|v| name(&v.source).is_some());
-            if !mirror && let Some(anchor) = &next.relative_to {
+            if let Some(anchor) = next.active_anchor() {
                 let connector = name(anchor);
                 known &= connector.is_some();
                 next.relative_to = connector;
