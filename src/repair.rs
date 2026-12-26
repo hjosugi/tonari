@@ -138,6 +138,16 @@ impl Stream {
         udp: &UdpSocket,
         request: impl FnOnce(u32, u8) -> bool,
     ) -> Option<Batch> {
+        self.receive_with_clock(Instant::now, wire, udp, request)
+    }
+
+    fn receive_with_clock(
+        &mut self,
+        now: impl Fn() -> Instant,
+        wire: &[u8],
+        udp: &UdpSocket,
+        request: impl FnOnce(u32, u8) -> bool,
+    ) -> Option<Batch> {
         let (seq, packet, parity) = self.authenticate(wire)?;
         let mut fec_recovered = u32::from(parity);
         let first = self.last + 1;
@@ -153,7 +163,7 @@ impl Stream {
             });
         }
 
-        let start = Instant::now();
+        let start = now();
         let mut request = (self.repair
             && self
                 .last_request
@@ -173,13 +183,13 @@ impl Stream {
         let mut buf = [0; 1233]; // One extra byte rejects oversized, truncated UDP.
         // Bound both the work and the wait. Never restart the timer on arrival.
         for _ in 1..WINDOW {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(now());
             let mut fds = [PollFd::new(udp, PollFlags::IN)];
             if remaining.is_zero()
                 || !matches!(poll(&mut fds, Some(&remaining.try_into().unwrap())), Ok(1))
             {
                 let Some(send) = request.take() else { break };
-                if start.elapsed() >= REPAIR_WAIT || !send(first, gap as u8) {
+                if now().duration_since(start) >= REPAIR_WAIT || !send(first, gap as u8) {
                     break;
                 }
                 self.last_request = Some(start);
@@ -247,18 +257,26 @@ mod tests {
         let socket = socket();
         let dest = socket.local_addr().unwrap();
         let packets: Vec<_> = (1..=MAX_GAP + 1).map(|i| tx.seal(&[i]).unwrap()).collect();
+        // The test sends synchronously on loopback. Keep scheduler pauses
+        // out of the packet age and repair deadlines.
+        let now = Instant::now();
         for p in &packets {
-            cache.insert(p.clone(), Instant::now());
+            cache.insert(p.clone(), now);
         }
         let last = packets.last().unwrap();
         let batch = stream
-            .receive(last, &socket, |first, count| {
-                assert_eq!((first, count), (1, MAX_GAP));
-                cache.resend(first, count, Instant::now(), |packet| {
-                    socket.send_to(packet, dest).unwrap();
-                });
-                true
-            })
+            .receive_with_clock(
+                || now,
+                last,
+                &socket,
+                |first, count| {
+                    assert_eq!((first, count), (1, MAX_GAP));
+                    cache.resend(first, count, now, |packet| {
+                        socket.send_to(packet, dest).unwrap();
+                    });
+                    true
+                },
+            )
             .unwrap();
         assert_eq!(batch.missed, 0);
         assert_eq!(batch.recovered, MAX_GAP as u32);
@@ -275,6 +293,33 @@ mod tests {
     }
 
     #[test]
+    fn repair_deadline_includes_time_spent_requesting_packets() {
+        let (mut tx, rx) = test_video_pair();
+        let mut stream = Stream::new(rx, true, false);
+        let udp = socket();
+        let first = tx.seal(&[1]).unwrap();
+        let second = tx.seal(&[2]).unwrap();
+        let start = Instant::now();
+        let now = std::cell::Cell::new(start);
+        let batch = stream
+            .receive_with_clock(
+                || now.get(),
+                &second,
+                &udp,
+                |seq, count| {
+                    assert_eq!((seq, count), (1, 1));
+                    udp.send_to(&first, udp.local_addr().unwrap()).unwrap();
+                    now.set(start + REPAIR_WAIT);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(now.get(), start + REPAIR_WAIT);
+        assert_eq!((batch.missed, batch.recovered), (1, 0));
+        assert_eq!(batch.packet, [2]);
+    }
+
+    #[test]
     fn reorder_works_with_a_legacy_host_and_ignores_bad_data() {
         let (mut tx, rx) = test_video_pair();
         let mut stream = Stream::new(rx, false, false);
@@ -286,8 +331,9 @@ mod tests {
         bad[16] ^= 1;
         socket.send_to(&bad, dest).unwrap();
         socket.send_to(&first, dest).unwrap();
+        let now = Instant::now();
         let batch = stream
-            .receive(&next, &socket, |_, _| unreachable!())
+            .receive_with_clock(|| now, &next, &socket, |_, _| unreachable!())
             .unwrap();
         assert_eq!(batch.earlier, vec![vec![1]]);
         assert_eq!(batch.packet, vec![2]);
@@ -367,7 +413,10 @@ mod tests {
         for p in &packets[2..] {
             udp.send_to(p, udp.local_addr().unwrap()).unwrap();
         }
-        let batch = stream.receive(&packets[1], &udp, never).unwrap();
+        let now = Instant::now();
+        let batch = stream
+            .receive_with_clock(|| now, &packets[1], &udp, never)
+            .unwrap();
         assert_eq!(
             (batch.recovered, batch.fec_recovered, batch.missed),
             (1, 1, 0)
@@ -401,8 +450,9 @@ mod tests {
         let udp = socket();
         let mut cache = Cache::default();
         let first = protected_frame(&mut tx, &mut enc);
+        let now = Instant::now();
         for p in &first[..4] {
-            cache.insert(p.clone(), Instant::now());
+            cache.insert(p.clone(), now);
             assert_eq!(
                 stream
                     .receive(p, &udp, |_, _| unreachable!())
@@ -413,7 +463,7 @@ mod tests {
         }
         let second = protected_frame(&mut tx, &mut enc);
         for p in &second[..4] {
-            cache.insert(p.clone(), Instant::now());
+            cache.insert(p.clone(), now);
         }
         assert_eq!(
             stream
@@ -424,13 +474,18 @@ mod tests {
         );
         udp.send_to(&second[4], udp.local_addr().unwrap()).unwrap();
         let batch = stream
-            .receive(&second[3], &udp, |first, count| {
-                assert_eq!((first, count), (6, 2));
-                cache.resend(first, count, Instant::now(), |p| {
-                    udp.send_to(p, udp.local_addr().unwrap()).unwrap();
-                });
-                true
-            })
+            .receive_with_clock(
+                || now,
+                &second[3],
+                &udp,
+                |first, count| {
+                    assert_eq!((first, count), (6, 2));
+                    cache.resend(first, count, now, |p| {
+                        udp.send_to(p, udp.local_addr().unwrap()).unwrap();
+                    });
+                    true
+                },
+            )
             .unwrap();
         assert_eq!(
             (batch.recovered, batch.fec_recovered, batch.missed),
