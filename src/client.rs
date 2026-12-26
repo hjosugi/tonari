@@ -84,6 +84,45 @@ impl ViewUpdate {
         next.grab_shortcuts &= !self.no_grab;
         next
     }
+
+    /// The options to apply, or why this window cannot use them.
+    fn checked(&self, c: &Client, mirror: bool) -> Result<ConnectOptions, &'static str> {
+        let mut next = self.apply(c);
+        next.mirror = mirror;
+        if (mirror || !next.selection.0.is_empty())
+            && c.link
+                .as_ref()
+                .is_some_and(|l| l.is_ready() && !l.allows_mirror())
+        {
+            return Err("接続先がミラー共有を許可していません");
+        }
+        let monitors = gdk::Display::default().map_or(0, |d| d.monitors().n_items());
+        let mirrors = self.selection.iter().flat_map(|s| &s.0);
+        if self
+            .monitor
+            .into_iter()
+            .chain(mirrors.filter_map(|v| v.local))
+            .any(|m| m >= monitors)
+        {
+            return Err("指定した手元の画面がありません。番号は 0 から数えます");
+        }
+        if c.receiver.is_some() && (self.selection.is_some() || self.relative_to.is_some()) {
+            let name = |s: &str| crate::link::resolve(&c.screens, s);
+            let mut known = next.selection.pin(&c.screens).is_ok()
+                && next.selection.0.iter().all(|v| name(&v.source).is_some());
+            if !mirror && let Some(anchor) = &next.relative_to {
+                let connector = name(anchor);
+                known &= connector.is_some();
+                next.relative_to = connector;
+            }
+            if !known {
+                return Err(
+                    "指定した画面を使えません。接続先の画面一覧と共有設定を確認してください",
+                );
+            }
+        }
+        Ok(next)
+    }
 }
 
 impl CursorMode {
@@ -299,88 +338,14 @@ pub fn run(
     let endpoint = format!("{}:{}", opts.host, opts.port);
     let expected = endpoint.clone();
     app.connect_command_line(move |app, cmd| {
-        let args = cmd.arguments();
-        if !(3..=5).contains(&args.len())
-            || args[1] != expected.as_str()
-            || !matches!(args[2].to_str(), Some("mirror" | "extend" | "keep" | "mirror-selected" | "extend-selected"))
-            || (args.len() >= 4 && !matches!(args[3].to_str(), Some("view" | "keep")))
-        {
+        let Some(command) = Invocation::parse(&cmd.arguments(), &expected) else {
             return glib::ExitCode::FAILURE;
-        }
+        };
         if let Some(c) = state.borrow().as_ref() {
-            let mirror = if args[2] == "keep" {
-                c.borrow().opts.mirror
-            } else {
-                args[2] == "mirror" || args[2] == "mirror-selected"
-            };
-            // A second invocation can restrict input, never restore it silently.
-            let view = args.len() >= 4 && args[3] == "view" && !c.borrow().opts.view_only;
-            if let Some(json) = args.get(4) {
-                let Some(update) = json
-                    .to_str()
-                    .and_then(|text| serde_json::from_str::<ViewUpdate>(text).ok())
-                else {
-                    return glib::ExitCode::FAILURE;
-                };
-                let mut next = update.apply(&c.borrow());
-                if (mirror || !next.selection.0.is_empty())
-                    && c.borrow()
-                        .link
-                        .as_ref()
-                        .is_some_and(|l| l.is_ready() && !l.allows_mirror())
-                {
-                    c.borrow().notice("接続先がミラー共有を許可していません");
-                    return glib::ExitCode::FAILURE;
-                }
-                let monitors = gdk::Display::default().map_or(0, |d| d.monitors().n_items());
-                if update.monitor.is_some_and(|m| m >= monitors)
-                    || update.selection.as_ref().is_some_and(|s| s.0.iter().any(|v| v.local.is_some_and(|m| m >= monitors))) {
-                    c.borrow()
-                        .notice("指定した手元の画面がありません。番号は 0 から数えます");
-                    return glib::ExitCode::FAILURE;
-                }
-                next.mirror = mirror;
-                if c.borrow().receiver.is_some() && (update.selection.is_some() || update.relative_to.is_some()) {
-                    let client = c.borrow();
-                    let screens = &client.screens;
-                    if next.selection.pin(screens).is_err()
-                        || next.selection.0.iter().any(|v| crate::link::resolve(screens, &v.source).is_none())
-                        || (!mirror && next.relative_to.as_ref().is_some_and(|s| crate::link::resolve(screens,s).is_none())) {
-                        client.notice("指定した画面を使えません。接続先の画面一覧と共有設定を確認してください");
-                        return glib::ExitCode::FAILURE;
-                    }
-                    if !mirror {
-                        next.relative_to = next.relative_to.as_deref().and_then(|s| crate::link::resolve(screens,s));
-                    }
-                }
-                next.view_only |= view;
-                let window = c.borrow().window.clone();
-                settings::apply_options(c, next);
-                if c.borrow().link.is_none() && c.borrow().retry.is_none() {
-                    Client::restart(c);
-                }
-                window.present();
-                return glib::ExitCode::SUCCESS;
-            }
-            if view {
-                c.borrow_mut().set_view_only(true);
-            }
-            if c.borrow().opts.mirror == mirror {
-                if c.borrow().link.is_none() && c.borrow().retry.is_none() {
-                    Client::restart(c);
-                } else if view {
-                    let window = c.borrow().window.clone();
-                    window.present();
-                } else {
-                    Client::toggle(c);
-                }
-            } else {
-                Client::switch_mode(c, mirror);
-            }
-        } else {
-            let c = Client::build(app, opts.clone(), host_ip, client_id.clone(), None);
-            *state.borrow_mut() = Some(c);
+            return command.run(c);
         }
+        let c = Client::build(app, opts.clone(), host_ip, client_id.clone(), None);
+        *state.borrow_mut() = Some(c);
         glib::ExitCode::SUCCESS
     });
     let mut args = vec!["tonari", &endpoint, mode];
@@ -397,6 +362,83 @@ pub fn run(
         "the open tonari window refused this: see its message, or close it to connect to a different host"
     );
     Ok(())
+}
+
+/// What a `connect` command asks of the window that is already open.
+struct Invocation {
+    /// None keeps the current mode.
+    mirror: Option<bool>,
+    view_only: bool,
+    update: Option<String>,
+}
+
+impl Invocation {
+    fn parse(args: &[std::ffi::OsString], endpoint: &str) -> Option<Self> {
+        if !(3..=5).contains(&args.len()) || args[1] != endpoint {
+            return None;
+        }
+        let mirror = match args[2].to_str()? {
+            "mirror" | "mirror-selected" => Some(true),
+            "extend" | "extend-selected" => Some(false),
+            "keep" => None,
+            _ => return None,
+        };
+        let view_only = match args.get(3).map(|a| a.to_str()) {
+            Some(Some("view")) => true,
+            Some(Some("keep")) | None => false,
+            _ => return None,
+        };
+        let update = match args.get(4) {
+            Some(json) => Some(json.to_str()?.to_string()),
+            None => None,
+        };
+        Some(Self {
+            mirror,
+            view_only,
+            update,
+        })
+    }
+
+    fn run(&self, c: &Shared) -> glib::ExitCode {
+        let mirror = self.mirror.unwrap_or(c.borrow().opts.mirror);
+        // A second invocation can restrict input, never restore it silently.
+        let view = self.view_only && !c.borrow().opts.view_only;
+        if let Some(json) = &self.update {
+            let Ok(update) = serde_json::from_str::<ViewUpdate>(json) else {
+                return glib::ExitCode::FAILURE;
+            };
+            let next = update.checked(&c.borrow(), mirror);
+            let mut next = match next {
+                Ok(next) => next,
+                Err(reason) => {
+                    c.borrow().notice(reason);
+                    return glib::ExitCode::FAILURE;
+                }
+            };
+            next.view_only |= view;
+            let window = c.borrow().window.clone();
+            settings::apply_options(c, next);
+            if c.borrow().idle() {
+                Client::restart(c);
+            }
+            window.present();
+            return glib::ExitCode::SUCCESS;
+        }
+        if view {
+            c.borrow_mut().set_view_only(true);
+        }
+        if c.borrow().opts.mirror != mirror {
+            Client::switch_mode(c, mirror);
+        } else if c.borrow().idle() {
+            Client::restart(c);
+        } else if view {
+            let window = c.borrow().window.clone();
+            window.present();
+        } else {
+            Client::toggle(c);
+        }
+        glib::ExitCode::SUCCESS
+    }
 }
 
 impl Client {
@@ -652,6 +694,11 @@ impl Client {
         window.present();
         Client::connect(&client);
         client
+    }
+
+    /// Neither connected nor about to retry.
+    fn idle(&self) -> bool {
+        self.link.is_none() && self.retry.is_none()
     }
 
     fn set_status(&self, text: Option<&str>) {
@@ -1438,4 +1485,42 @@ pub fn toggle_running() -> anyhow::Result<()> {
         bus.flush_sync(gio::Cancellable::NONE)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_from_other_versions() {
+        let parse = |args: &[&str]| {
+            let args: Vec<_> = ["tonari"].iter().chain(args).map(|&a| a.into()).collect();
+            Invocation::parse(&args, "e14:7290").map(|c| (c.mirror, c.view_only, c.update))
+        };
+        assert_eq!(
+            parse(&["e14:7290", "mirror"]),
+            Some((Some(true), false, None))
+        );
+        assert_eq!(
+            parse(&["e14:7290", "extend", "view"]),
+            Some((Some(false), true, None))
+        );
+        assert_eq!(
+            parse(&["e14:7290", "keep", "keep", "{}"]),
+            Some((None, false, Some("{}".into())))
+        );
+        assert_eq!(
+            parse(&["e14:7290", "mirror-selected", "keep", "{}"]),
+            Some((Some(true), false, Some("{}".into())))
+        );
+        for bad in [
+            &["e14:7290"][..],
+            &["other:7290", "mirror"],
+            &["e14:7290", "mirror-later"],
+            &["e14:7290", "keep", "control"],
+            &["e14:7290", "keep", "keep", "{}", "more"],
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?}");
+        }
+    }
 }
