@@ -347,9 +347,7 @@ impl Server {
                         .filter(|(_, c)| c.sent_ready)
                         .map(|(&id, _)| id)
                         .collect();
-                    for id in clients {
-                        s.send_layout(id);
-                    }
+                    s.send_layouts(&clients);
                 }
             },
         ));
@@ -1078,25 +1076,37 @@ impl Server {
             }));
         }
         if conn.edge {
-            self.send_layout(id);
+            self.send_layouts(&[id]);
         }
     }
 
-    fn send_layout(&mut self, id: u64) {
+    fn send_layouts(&mut self, clients: &[u64]) {
+        if clients.is_empty()
+            || !(self.opts.allow_mirror || self.opts.mirror || self.opts.allow_position)
+        {
+            return;
+        }
+        // One synchronous Mutter query and one encoding per notification.
+        // Each connection still checks its own source and pointer targets.
         let Ok(state) = Snapshot::current(&self.bus) else {
             return;
         };
-        let multi = self.opts.allow_displays;
-        let screens = state.screens(multi);
-        let Some(conn) = self.conns.get_mut(&id) else {
-            return;
-        };
-        if self.opts.allow_mirror || self.opts.mirror || self.opts.allow_position {
-            conn.send(&Msg::Screens {
-                screens: screens.clone(),
-            });
+        let screens = state.screens(self.opts.allow_displays);
+        let update = proto::encode(&Msg::Screens {
+            screens: screens.clone(),
+        });
+        for &id in clients {
+            let Some(conn) = self.conns.get_mut(&id) else {
+                continue;
+            };
+            conn.tls.send(&update);
+            let edge = conn.edge;
+            self.update_layout(id, edge, &state, &screens);
         }
-        let edge = conn.edge;
+    }
+
+    fn update_layout(&mut self, id: u64, edge: bool, state: &Snapshot, screens: &[proto::Screen]) {
+        let multi = self.opts.allow_displays;
         let Some(d) = self.display_of(id) else { return };
         if let Some(source) = &d.source {
             if !screens.iter().any(|s| {
@@ -1111,8 +1121,8 @@ impl Server {
         let Some(vm) = d.vm.as_mut().filter(|_| edge) else {
             return;
         };
-        vm.refresh_targets(&state, multi);
-        let desktop = vm.layout(&state);
+        vm.refresh_targets(state, multi);
+        let desktop = vm.layout(state);
         // Older viewers only know how to inject on the primary.
         let primary = vm.primary();
         let side = desktop

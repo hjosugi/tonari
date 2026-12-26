@@ -152,31 +152,44 @@ impl Client {
         let Some(app) = c.window.application() else {
             return;
         };
-        let opts = c.opts.clone();
-        let ip = c.host_ip;
-        let id = c.client_id.clone();
-        let screens = c.screens.clone();
-        let count = gdk::Display::default().map_or(0, |d| d.monitors().n_items());
-        drop(c);
-        let mut selection = opts.selection.clone();
-        if selection.pin(&screens).is_err() {
+        let mut base = c.opts.clone();
+        if base.selection.pin(&c.screens).is_err() {
+            drop(c);
             Self::close_extras(this);
             this.borrow()
                 .notice("指定した画面を確認できません。接続先の画面一覧を確認してください");
             return;
         }
-        this.borrow_mut().opts.selection = selection.clone();
-        let mut base = opts;
-        base.selection = selection;
+        let ip = c.host_ip;
+        let id = c.client_id.clone();
+        let count = gdk::Display::default().map_or(0, |d| d.monitors().n_items());
+        drop(c);
+        this.borrow_mut().opts.selection = base.selection.clone();
         let mut children = std::mem::take(&mut this.borrow_mut().children);
-        // The suffix belongs to a window slot, not to a connector supplied
-        // by the server. A reconnect must never replace the main connection.
-        let mut next = Vec::new();
+        // Reserve every surviving stream by its pinned connector before
+        // reusing spare windows. Inserting a view must not displace the rest.
+        let mut keep: Vec<_> = base
+            .extras()
+            .iter()
+            .map(|view| {
+                let i = children.iter().position(|child| {
+                    child
+                        .borrow()
+                        .opts
+                        .selection
+                        .0
+                        .first()
+                        .is_some_and(|old| old.source == view.source)
+                })?;
+                Some(children.swap_remove(i))
+            })
+            .collect();
+        let mut next: Vec<Shared> = Vec::with_capacity(keep.len());
         let mut used = Vec::new();
         if !base.windowed {
             used.push(base.local_index());
         }
-        for view in base.extras() {
+        for (index, view) in base.extras().iter().enumerate() {
             let mut options = base.clone();
             options.mirror = true;
             options.edge = false;
@@ -193,17 +206,21 @@ impl Client {
             if !options.windowed {
                 used.push(options.monitor);
             }
-            let child = if children.is_empty() {
-                // Closing a middle window leaves a hole in the slot numbers.
-                let slot = (0..=next.len())
-                    .map(|n| format!("{id}-m{n}"))
-                    .find(|id| next.iter().all(|c: &Shared| c.borrow().client_id != *id))
-                    .expect("there is one more slot than live windows");
-                Self::build(&app, options, ip, slot, Some(Rc::downgrade(this)))
-            } else {
-                let child = children.remove(0);
+            let child = if let Some(child) = keep[index].take().or_else(|| children.pop()) {
                 super::settings::apply_options(&child, options);
                 child
+            } else {
+                // A slot belongs to a window, never to a remote connector.
+                // Both assigned windows and pending matches still own theirs.
+                let slot = (0..=keep.len())
+                    .map(|n| format!("{id}-m{n}"))
+                    .find(|id| {
+                        next.iter()
+                            .chain(keep.iter().flatten())
+                            .all(|c| c.borrow().client_id != *id)
+                    })
+                    .expect("there is one more slot than live windows");
+                Self::build(&app, options, ip, slot, Some(Rc::downgrade(this)))
             };
             next.push(child);
         }

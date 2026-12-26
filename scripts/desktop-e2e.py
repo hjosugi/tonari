@@ -353,9 +353,28 @@ def multi_display():
     viewer.terminate()
     assert viewer.wait(timeout=8) == 0
     wait_for(lambda: len(host.monitors()) == 5)
+    print("occupied position and reuse after an interrupted connection OK", flush=True)
+
+    # Removing the first child must leave the following windows connected.
+    # Inserting a window ahead of them must not reuse a reserved client ID.
+    start = len(server_log.read_text())
+    mirrors = [*connect, "--windowed", "--size", "640x360", "--mirror-monitors"]
+    viewer = launch([*mirrors, "1,2,3,4"], client.env, "reuse.log")
+    reuse = work/"reuse.log"
+    wait_for(lambda: reuse.read_text().count("display caps:") >= 4, timeout=45)
+    sp.run([*mirrors, "1,3,4"], env=client.env, check=True, timeout=15)
+    wait_for(lambda: "stopping mirror" in server_log.read_text()[start:])
+    sp.run([*mirrors, "1,5,3,4"], env=client.env, check=True, timeout=15)
+    wait_for(lambda: f"mirroring {expected[4]}" in reuse.read_text()
+             and reuse.read_text().count("display caps:") >= 5, timeout=30)
+    viewer.terminate()
+    assert viewer.wait(timeout=8) == 0
+    wait_for(lambda: server_log.read_text()[start:].count("stopping mirror") >= 5)
+    assert server_log.read_text()[start:].count("RecordMonitor") == 5
+    assert all(reuse.read_text().count(f"mirroring {name}\n") == 1 for name in expected)
+    print("unchanged mirrors stayed connected when removing and inserting a window OK", flush=True)
     server.terminate()
     server.wait(timeout=6)
-    print("occupied position and reuse after an interrupted connection OK", flush=True)
 
 
 def single_display():

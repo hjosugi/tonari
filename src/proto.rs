@@ -336,18 +336,20 @@ impl Msg {
 
 /// Collapse runs of consecutive pointer motions into their last one. Motions
 /// separated by a click or key keep their order.
-pub fn coalesce_motion(msgs: Vec<Msg>) -> Vec<Msg> {
-    let mut out: Vec<Msg> = Vec::with_capacity(msgs.len());
-    for msg in msgs {
-        if let Some(target) = msg.motion_target()
-            && out.last().and_then(Msg::motion_target) == Some(target)
+pub fn coalesce_motion(mut msgs: Vec<Msg>) -> Vec<Msg> {
+    // dedup_by removes the later element. Keep its coordinates in the
+    // earlier slot, reusing the reader's buffer even for a single event.
+    msgs.dedup_by(|later, earlier| {
+        if let Some(target) = later.motion_target()
+            && earlier.motion_target() == Some(target)
         {
-            *out.last_mut().unwrap() = msg;
+            std::mem::swap(earlier, later);
+            true
         } else {
-            out.push(msg);
+            false
         }
-    }
-    out
+    });
+    msgs
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -613,6 +615,21 @@ mod tests {
             coalesce_motion(vec![m(1.), p(2.), p(3.), m(4.)]),
             vec![m(1.), p(3.), m(4.)]
         );
+    }
+
+    #[test]
+    fn coalescing_reuses_storage_without_dropping_repeated_keys() {
+        let key = Msg::Key { k: 25, p: true };
+        let msgs = vec![
+            key.clone(),
+            key.clone(),
+            Msg::Motion { x: 1., y: 2. },
+            Msg::Motion { x: 3., y: 4. },
+        ];
+        let buf = msgs.as_ptr();
+        let got = coalesce_motion(msgs);
+        assert_eq!(got.as_ptr(), buf);
+        assert_eq!(got, vec![key.clone(), key, Msg::Motion { x: 3., y: 4. }]);
     }
 
     #[test]
