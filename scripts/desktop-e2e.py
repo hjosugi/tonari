@@ -216,8 +216,14 @@ def edge_switching():
     motion(1000, 88, 1)
     motion(-1400, 0, 1)
     assert "member=Activated" not in signals.read_text(), "captured an internal seam"
+    client.call("NotifyKeyboardKeycode", "(ub)", (56, True))
     motion(-52, 0, 17)
     button(1, 1)
+    client.chord(25)
+    client.call("NotifyKeyboardKeycode", "(ub)", (56, False))
+    client.chord(25)
+    keys = [k for k in logs[1].read_text().splitlines() if k.startswith("key ")]
+    assert keys[-2:] == ["key Alt+p", "key p"], keys
     motion(-100, 0, 14)
     button(0, 1)
     motion(100, 0, 20)
@@ -228,8 +234,14 @@ def edge_switching():
             "--below", left], env=client.env, check=True)
     wait_for(lambda: "enabled (2 segments)" in log.read_text())
     motion(400, 720, 1)
+    client.call("NotifyKeyboardKeycode", "(ub)", (100, True))
     motion(-52, 0, 17)
     button(1, 2)
+    client.chord(25)
+    client.call("NotifyKeyboardKeycode", "(ub)", (100, False))
+    client.chord(25)
+    assert logs[1].read_text().count("key Alt+p\n") == 2
+    assert logs[1].read_text().count("key p\n") == 2
     motion(100, 0, 7)
     wait_for(lambda: signals.read_text().count("member=Release") == 2)
     assert "double 1040" in signals.read_text().split("member=Release")[-1]
@@ -249,6 +261,9 @@ def edge_switching():
     time.sleep(.5)
     motion(0, 100, 8)
     button(0, 1)
+    client.chord(25)
+    assert "key p\n" in logs[0].read_text() and "key Alt+" not in logs[0].read_text()
+    print("both Alt keys survive edge entry and release before the next crossing")
     motion(0, -100, 7)
     wait_for(lambda: signals.read_text().count("member=Release") == 3)
     assert signals.read_text().count("member=Start") == 1
@@ -520,6 +535,22 @@ def single_display():
     keys = (work/"input.log").read_text().splitlines()
     assert "key b" in keys and "key c" not in keys and "key d" not in keys, keys
     print("keyboard capture ends on leaving video")
+    for alt, side in [(56, "Alt_L"), (100, "Alt_R")]:
+        client.move(640, 14)
+        before = len((work/"input.log").read_text().splitlines())
+        client.call("NotifyKeyboardKeycode", "(ub)", (alt, True))
+        for _ in range(2):
+            client.click(640, 360)
+            client.chord(25)
+            client.move(640, 14)
+        client.click(640, 360)
+        client.chord(25)
+        client.call("NotifyKeyboardKeycode", "(ub)", (alt, False))
+        client.chord(25)
+        keys = (work/"input.log").read_text().splitlines()[before:]
+        assert [k for k in keys if k.startswith("key ")] == [
+            f"key {side}", "key Alt+p"] * 3 + ["key p"], keys
+    print("Alt held before click and during re-entry, both sides and release OK")
     client.click(640, 360)
     client.chord(29, 56, 42, 51)
     client.chord(1)

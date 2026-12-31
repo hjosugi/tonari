@@ -70,9 +70,14 @@ fn main() -> glib::ExitCode {
                 gdk::EventType::MotionNotify if motion => {
                     ev.position().map(|(x, y)| format!("motion {x:.0},{y:.0}"))
                 }
-                gdk::EventType::KeyPress => ev
-                    .downcast_ref::<gdk::KeyEvent>()
-                    .map(|k| format!("key {}", k.keyval().name().unwrap_or_default())),
+                gdk::EventType::KeyPress => ev.downcast_ref::<gdk::KeyEvent>().map(|k| {
+                    let alt = if k.modifier_state().contains(gdk::ModifierType::ALT_MASK) {
+                        "Alt+"
+                    } else {
+                        ""
+                    };
+                    format!("key {alt}{}", k.keyval().name().unwrap_or_default())
+                }),
                 gdk::EventType::ButtonPress => ev.downcast_ref::<gdk::ButtonEvent>().map(|b| {
                     let (x, y) = ev.position().unwrap_or_default();
                     format!("button {} at {x:.0},{y:.0}", b.button())

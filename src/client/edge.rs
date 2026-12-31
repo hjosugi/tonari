@@ -11,8 +11,8 @@ use ashpd::desktop::input_capture::{
     ReleaseOptions, StartOptions,
 };
 use futures_util::{FutureExt, StreamExt, select_biased};
-use gtk4::glib;
-use gtk4::prelude::GtkWindowExt;
+use gtk4::prelude::{DeviceExt, DisplayExt, GtkWindowExt, SeatExt, WidgetExt};
+use gtk4::{gdk, glib};
 use reis::{
     ei,
     event::{DeviceCapability as Cap, EiEvent as Event},
@@ -114,6 +114,18 @@ impl Client {
             } else {
                 self.send(&Msg::Resume);
             }
+        } else if self.window.is_active()
+            && let Some(alt) = self.alt.held()
+            && let Some(kbd) = self
+                .window
+                .display()
+                .default_seat()
+                .and_then(|s| s.keyboard())
+            && kbd.modifier_state().contains(gdk::ModifierType::ALT_MASK)
+        {
+            // A key held across the boundary has no press in the portal's
+            // stream. Only restore an Alt observed in this active window.
+            self.send_key(alt, true);
         }
     }
 
@@ -134,6 +146,7 @@ impl Client {
         match event {
             Event::KeyboardKey(k) => {
                 let pressed = k.state == ei::keyboard::KeyState::Press;
+                self.alt.observe(k.key, pressed);
                 let held = |l, r| self.keys.contains(l) || self.keys.contains(r);
                 if pressed
                     && ((k.key == 32 && held(29, 97) && held(56, 100) && held(42, 54))
@@ -141,12 +154,7 @@ impl Client {
                 {
                     return true;
                 }
-                if self.keys.update(k.key, pressed) {
-                    self.send(&Msg::Key {
-                        k: k.key,
-                        p: pressed,
-                    });
-                }
+                self.send_key(k.key, pressed);
             }
             Event::Button(b) => {
                 let pressed = b.state == ei::button::ButtonState::Press;

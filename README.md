@@ -86,6 +86,7 @@ tonari connect e14 --extend --relative-to 3 --position top --edge auto
 - **Click the video to send keys.** Physical key codes use the server's
   keyboard layout and input method. Moving off the picture or switching
   windows releases keys and restores local shortcuts. Click again to resume.
+  If you hold Alt while clicking back in, it applies to the next key.
 - **Short pipeline.** GPU capture (DMA-BUF) → VA-API encode with no B-frames,
   one reference frame and a small buffer → RTP over UDP → VA-API decode →
   DMA-BUF straight into GTK and the compositor. In-order packets go straight
@@ -315,6 +316,8 @@ save the position. Grant input sharing through the local GNOME prompt.
   A minimized viewer keeps video paused while you work. Move back toward this
   PC or press **Ctrl+Alt+Shift+D** or **Super+Esc** to return.
   Use `--no-edge` to disable switching for one session.
+- An Alt press in the active viewer carries across the edge. When the viewer
+  is minimized or another app has focus, press Alt after crossing.
 - A fullscreen mirror keeps the pointer in its window, because the picture
   already covers this screen. Edge switching resumes when the mirror is shown
   in a window or minimized. An extended monitor switches in fullscreen too.

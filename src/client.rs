@@ -221,6 +221,7 @@ struct Client {
     receiver: Option<Receiver>,
     stream: (u32, u32),
     keys: PressedSet,
+    alt: inputmap::WindowAlt,
     buttons: PressedSet,
     pointer: (f64, f64),
     hidden: bool,
@@ -540,6 +541,7 @@ impl Client {
                 receiver: None,
                 stream: (w, h),
                 keys: PressedSet::default(),
+                alt: inputmap::WindowAlt::default(),
                 buttons: PressedSet::default(),
                 pointer: (-1.0, -1.0),
                 cursor: false,
@@ -997,6 +999,7 @@ impl Client {
     }
 
     fn release_remote(&mut self) {
+        self.alt.released();
         if let Some(paste) = self.paste.take() {
             paste.task.abort();
             self.keys = paste.held;
@@ -1047,6 +1050,7 @@ impl Client {
     fn focus_changed(&mut self) {
         if !self.window.is_active() {
             self.view_key_down = false;
+            self.alt = inputmap::WindowAlt::default();
         }
         let active = !self.opts.view_only
             && self.window.is_active()
@@ -1166,6 +1170,25 @@ impl Client {
         });
     }
 
+    fn send_key(&mut self, code: u32, pressed: bool) {
+        if !self.keys.update(code, pressed) {
+            return;
+        }
+        let msg = Msg::Key {
+            k: code,
+            p: pressed,
+        };
+        if let Some(paste) = &mut self.paste {
+            if paste.events.len() < 256 {
+                paste.events.push(msg);
+            } else {
+                self.release_remote();
+            }
+        } else {
+            self.send(&msg);
+        }
+    }
+
     fn on_input(&mut self, event: &gdk::Event) -> (glib::Propagation, Option<Hotkey>) {
         use gdk::EventType as T;
         use glib::Propagation::{Proceed, Stop};
@@ -1183,61 +1206,43 @@ impl Client {
                     return (Proceed, None);
                 };
                 let pressed = event.event_type() == T::KeyPress;
+                self.alt.observe(code, pressed);
                 if code == inputmap::KEY_Z && self.view_key_down {
                     self.view_key_down = pressed;
                     return (Stop, None);
                 }
-                if pressed {
-                    let m = k.modifier_state();
-                    if let Some(h) = inputmap::hotkey(
-                        code,
-                        m.contains(gdk::ModifierType::CONTROL_MASK),
-                        m.contains(gdk::ModifierType::ALT_MASK),
-                        m.contains(gdk::ModifierType::SHIFT_MASK),
-                    ) {
-                        if h == Hotkey::ViewOnly {
-                            self.view_key_down = true;
-                        }
-                        // Ctrl, Alt and Shift already reached the server.
-                        self.release_remote();
-                        return (Stop, Some(h));
+                let mods = k.modifier_state();
+                let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+                let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                let alt = mods.contains(gdk::ModifierType::ALT_MASK) && !self.alt.known_up();
+                if pressed && let Some(h) = inputmap::hotkey(code, ctrl, alt, shift) {
+                    if h == Hotkey::ViewOnly {
+                        self.view_key_down = true;
                     }
+                    self.release_remote();
+                    return (Stop, Some(h));
                 }
                 if !ready || !self.video_focus || !self.window.is_active() {
                     return (Proceed, None);
                 }
-                let mods = k.modifier_state();
-                let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
-                let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
                 if pressed
                     && self.sharing
                     && self.paste.is_none()
-                    && !mods.intersects(
-                        gdk::ModifierType::ALT_MASK
-                            | gdk::ModifierType::SUPER_MASK
-                            | gdk::ModifierType::META_MASK,
-                    )
+                    && !alt
+                    && !mods
+                        .intersects(gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK)
                     && ((ctrl && code == 47) || (!ctrl && shift && code == 110))
                     && !self.window.clipboard().is_local()
                     && !self.keys.contains(code)
                 {
                     self.start_paste(code);
                 }
-                if self.keys.update(code, pressed) {
-                    let msg = Msg::Key {
-                        k: code,
-                        p: pressed,
-                    };
-                    if let Some(paste) = &mut self.paste {
-                        if paste.events.len() < 256 {
-                            paste.events.push(msg);
-                        } else {
-                            self.release_remote();
-                        }
-                    } else {
-                        self.send(&msg);
-                    }
+                if (!pressed || !k.is_modifier())
+                    && let Some((alt, down)) = self.alt.reconcile(&self.keys, code, pressed, alt)
+                {
+                    self.send_key(alt, down);
                 }
+                self.send_key(code, pressed);
                 (Stop, None)
             }
             T::LeaveNotify => {

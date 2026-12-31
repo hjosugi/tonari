@@ -104,6 +104,82 @@ pub const KEY_D: u32 = 32;
 pub const KEY_Z: u32 = 44;
 pub const KEY_X: u32 = 45;
 pub const KEY_M: u32 = 50;
+pub const KEY_LEFTALT: u32 = 56;
+pub const KEY_RIGHTALT: u32 = 100;
+
+/// A click can give the video keyboard focus in the middle of an Alt chord.
+/// Remember the side when the press happened in this window. When focus came
+/// from another window GDK gives us only a mask, so pair either release with
+/// the inferred left Alt. Never infer AltGr from the right key's position.
+#[derive(Default)]
+pub struct WindowAlt {
+    // None until this window or its portal actually sees an Alt event.
+    observed: Option<[bool; 2]>,
+    inferred: bool,
+}
+
+impl WindowAlt {
+    pub fn observe(&mut self, code: u32, pressed: bool) {
+        let side = match code {
+            KEY_LEFTALT => 0,
+            KEY_RIGHTALT => 1,
+            _ => return,
+        };
+        self.observed.get_or_insert_default()[side] = pressed;
+        if pressed && code == KEY_LEFTALT {
+            self.inferred = false;
+        }
+    }
+
+    /// The portal starts delivering key events only after a crossing. GDK
+    /// may still report Alt after a portal release, so require a known press.
+    pub fn held(&self) -> Option<u32> {
+        match self.observed? {
+            [true, _] => Some(KEY_LEFTALT),
+            [false, true] => Some(KEY_RIGHTALT),
+            [false, false] => None,
+        }
+    }
+
+    pub fn known_up(&self) -> bool {
+        self.observed == Some([false, false])
+    }
+
+    /// Extra key transition to send immediately before this video key event.
+    pub fn reconcile(
+        &mut self,
+        keys: &PressedSet,
+        code: u32,
+        pressed: bool,
+        alt: bool,
+    ) -> Option<(u32, bool)> {
+        let is_alt = matches!(code, KEY_LEFTALT | KEY_RIGHTALT);
+        let release_inferred = match code {
+            KEY_LEFTALT => !pressed,
+            KEY_RIGHTALT => !pressed && !keys.contains(KEY_RIGHTALT),
+            _ => !alt,
+        };
+        if self.inferred && release_inferred {
+            self.inferred = false;
+            return Some((KEY_LEFTALT, false));
+        }
+        if pressed
+            && !is_alt
+            && alt
+            && !self.known_up()
+            && !keys.contains(KEY_LEFTALT)
+            && !keys.contains(KEY_RIGHTALT)
+        {
+            self.inferred = self.observed.is_none();
+            return Some((self.held().unwrap_or(KEY_LEFTALT), true));
+        }
+        None
+    }
+
+    pub fn released(&mut self) {
+        self.inferred = false;
+    }
+}
 
 /// Ctrl+Alt+Shift+<key>, the same family of shortcuts Moonlight uses.
 pub fn hotkey(evdev_code: u32, ctrl: bool, alt: bool, shift: bool) -> Option<Hotkey> {
@@ -233,5 +309,69 @@ mod tests {
         s.press(56);
         assert_eq!(s.release_all(), vec![29, 56]);
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn alt_held_before_click_survives_reentry_and_releases() {
+        for code in [KEY_LEFTALT, KEY_RIGHTALT] {
+            let mut alt = WindowAlt::default();
+            let mut keys = PressedSet::default();
+            alt.observe(code, true);
+            for _ in 0..2 {
+                assert_eq!(alt.reconcile(&keys, 25, true, true), Some((code, true)));
+                keys.press(code);
+                assert_eq!(alt.reconcile(&keys, 32, true, true), None);
+                assert_eq!(keys.release_all(), [code]);
+                alt.released();
+            }
+            alt.observe(code, false);
+            assert_eq!(alt.reconcile(&keys, 25, true, false), None);
+            // The release can arrive via the input capture portal while the
+            // window still reports the old GDK modifier mask.
+            assert_eq!(alt.held(), None);
+            assert_eq!(alt.reconcile(&keys, 25, true, true), None);
+        }
+    }
+
+    #[test]
+    fn missing_alt_press_uses_mask_and_either_release() {
+        for code in [KEY_LEFTALT, KEY_RIGHTALT] {
+            let mut alt = WindowAlt::default();
+            let mut keys = PressedSet::default();
+            assert_eq!(alt.reconcile(&keys, 25, false, true), None);
+            assert_eq!(
+                alt.reconcile(&keys, 25, true, true),
+                Some((KEY_LEFTALT, true))
+            );
+            keys.press(KEY_LEFTALT);
+            assert_eq!(alt.reconcile(&keys, 25, false, true), None);
+            assert_eq!(
+                alt.reconcile(&keys, code, false, true),
+                Some((KEY_LEFTALT, false))
+            );
+            keys.release(KEY_LEFTALT);
+            assert_eq!(alt.reconcile(&keys, code, false, true), None);
+            // Physical right Alt without the Alt mask may be AltGr.
+            alt.observe(KEY_RIGHTALT, true);
+            assert_eq!(alt.reconcile(&keys, 25, true, false), None);
+        }
+    }
+
+    #[test]
+    fn real_alt_keys_are_not_repeated_or_released_by_another_key() {
+        let mut alt = WindowAlt::default();
+        let mut keys = PressedSet::default();
+        for code in [KEY_LEFTALT, KEY_RIGHTALT] {
+            alt.observe(code, true);
+            assert_eq!(alt.reconcile(&keys, code, true, true), None);
+            keys.press(code);
+        }
+        assert_eq!(alt.reconcile(&keys, 25, true, true), None);
+        alt.observe(KEY_RIGHTALT, false);
+        assert_eq!(alt.held(), Some(KEY_LEFTALT));
+        assert_eq!(alt.reconcile(&keys, KEY_RIGHTALT, false, true), None);
+        keys.release(KEY_RIGHTALT);
+        assert_eq!(alt.reconcile(&keys, 25, true, true), None);
+        assert_eq!(keys.release_all(), [KEY_LEFTALT]);
     }
 }
