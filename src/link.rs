@@ -34,6 +34,7 @@ pub enum LinkEvent {
         fec: bool,
         clipboard: bool,
         files: bool,
+        on_demand: bool,
         cursor: bool,
         codec: String,
         width: u32,
@@ -46,8 +47,12 @@ pub enum LinkEvent {
     Clipboard(crate::clipboard::Chunk),
     Files(u64, crate::files::Op),
     ClipboardUnavailable,
-    /// The host's clipboard took a newer copy.
-    ClipboardOwner,
+    /// The host's clipboard took a newer copy, or was emptied.
+    ClipboardOwner {
+        cleared: bool,
+        away: bool,
+        refused: bool,
+    },
     /// The link is over; make a new one to retry.
     Closed(String),
 }
@@ -438,6 +443,7 @@ impl Link {
                         monitor: i.hello.monitor.clone(),
                         repair: true,
                         fec: true,
+                        on_demand: true,
                         w: i.hello.width,
                         h: i.hello.height,
                         hz: i.hello.refresh,
@@ -460,6 +466,7 @@ impl Link {
                 input_only,
                 clipboard,
                 files,
+                on_demand,
                 cursor,
                 codec,
                 w,
@@ -502,6 +509,7 @@ impl Link {
                         mirror,
                         clipboard,
                         files,
+                        on_demand,
                         cursor,
                         codec,
                         width: w,
@@ -538,7 +546,15 @@ impl Link {
                 events.push(LinkEvent::Layout(side, width, height, desktop));
             }
             Msg::Files { id, op } if self.is_ready() => events.push(LinkEvent::Files(id, op)),
-            Msg::ClipboardOwner if self.is_ready() => events.push(LinkEvent::ClipboardOwner),
+            Msg::ClipboardOwner {
+                cleared,
+                away,
+                refused,
+            } if self.is_ready() => events.push(LinkEvent::ClipboardOwner {
+                cleared,
+                away,
+                refused,
+            }),
             Msg::Clipboard { chunk } if self.is_ready() => events.push(LinkEvent::Clipboard(chunk)),
             Msg::ClipboardFocus { active: false } if self.is_ready() => {
                 events.push(LinkEvent::ClipboardUnavailable)

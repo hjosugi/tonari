@@ -98,8 +98,8 @@ class Desktop:
             launch(["wl-copy", "--foreground", "--type", mime], self.env, "copy.log", stdin=f)
         time.sleep(.5)
 
-    def paste(self, mime="text/plain;charset=utf-8"):
-        return sp.check_output(["wl-paste", "-n", "--type", mime], env=self.env, timeout=4)
+    def paste(self, mime="text/plain;charset=utf-8", timeout=4):
+        return sp.check_output(["wl-paste", "-n", "--type", mime], env=self.env, timeout=timeout)
 
     def monitors(self):
         name = "org.gnome.Mutter.DisplayConfig"
@@ -654,34 +654,22 @@ def file_transfers():
     def batches(desktop):
         return len(list(staged(desktop).glob("tonari-*")))
 
+    def pasted(desktop, timeout=40):
+        # What a paste gets. Asking is what sends the files.
+        uris = desktop.paste("text/uri-list", timeout=timeout).decode().split()
+        return [Path(unquote(urlsplit(uri).path)) for uri in uris]
+
     def verify(desktop):
         # Clipboard copies are staged in the cache, not in Downloads.
         dest = staged(desktop)
         assert not (work/desktop.role/"Downloads/tonari").exists()
-        wait_for(lambda: any(dest.glob("tonari-*")), timeout=40)
-        time.sleep(.5)
-        copied = desktop.paste(mime).decode().splitlines()
-        assert copied[0] == "copy", copied
-        uris = desktop.paste("text/uri-list").decode().splitlines()
-        assert copied[1:] == uris and len(uris) == len(files), uris
-        for source, uri in zip(files, uris):
-            target = Path(unquote(urlsplit(uri).path))
+        copies = pasted(desktop)
+        assert len(copies) == len(files), copies
+        for source, target in zip(files, copies):
             assert target.parent.parent == dest and target.name == source.name, target
             assert target.read_bytes() == source.read_bytes()
             assert int(target.stat().st_mtime) == int(source.stat().st_mtime)
         assert not list(dest.glob(".partial-*"))
-    client.copy(("cut\n"+selection).encode(), mime)
-    client.click(640, 360)
-    client.chord(29, 47)
-    verify(host)
-    print("multi-file copy to host OK", flush=True)
-    # A remote clipboard change alone must not start a download.
-    host.copy(selection.encode(), "text/uri-list")
-    assert not batches(client)
-    client.chord(29, 46)
-    host.copy(selection.encode(), "text/uri-list")
-    verify(client)
-    print("multi-file copy to client OK", flush=True)
 
     def press(x, y, button):
         client.move(x, y)
@@ -690,36 +678,256 @@ def file_transfers():
             time.sleep(.08)
         time.sleep(.2)
 
+    def recorder(name, *options, on=None):
+        log = work/f"{name}.log"
+        job = launch([binary.parent/"examples/input-logger", log, *options], (on or host).env,
+                     f"{name}-window.log")
+        wait_for(lambda: log.exists() and "ready" in log.read_text(), timeout=30)
+        return job, log
+
+    def pastes(log):
+        return [line[7:].split("|") for line in log.read_text().splitlines()
+                if line.startswith("pasted ")]
+
+    # Ctrl+V offers the files; they cross once something on the host takes them.
+    client.copy(("cut\n"+selection).encode(), mime)
+    client.click(640, 360)
+    client.chord(29, 47)
+    wait_for(lambda: "key v" in (work/"input.log").read_text())
+    time.sleep(1)
+    assert not batches(host), "sent before anything pasted"
+    verify(host)
+    assert batches(host) == 1
+    print("multi-file copy to host, sent when the host pastes, OK", flush=True)
+    # A remote clipboard change alone must not offer anything.
+    client.click(640, 360)
+    host.copy(selection.encode(), "text/uri-list")
+    client.chord(29, 46)
+    host.copy(selection.encode(), "text/uri-list")
+    time.sleep(1)
+    assert not batches(client), "fetched before anything pasted"
+    verify(client)
+    print("multi-file copy to client, fetched when it pastes, OK", flush=True)
+
     # "Copy" in a menu on the host: the click that picks it asks for the files.
-    before = batches(client)
+    client.click(640, 360)
     press(640, 300, 273)
     press(660, 320, 272)
     host.copy(selection.encode(), "text/uri-list")
-    wait_for(lambda: batches(client) == before + 1, timeout=30)
-    # A cut in the same way is a move within the host.
+    time.sleep(1.5)
+    assert batches(client) == 1
+    verify(client)
+    assert batches(client) == 2
+    # A cut in the same way moves nothing: a paste here gets a copy.
+    note = work/"note.txt"
+    note.write_text("note")
+    client.click(640, 360)
     press(640, 300, 273)
     press(660, 320, 272)
-    host.copy(("cut\n"+selection).encode(), mime)
-    time.sleep(1.5)
-    assert batches(client) == before + 1
-    print("menu copy arrives and menu cut stays on the host OK", flush=True)
+    host.copy(f"cut\n{note.as_uri()}".encode(), mime)
+    time.sleep(1)
+    assert batches(client) == 2
+    assert [c.read_text() for c in pasted(client)] == ["note"] and note.exists()
+    print("menu copy and menu cut are offered without being sent OK", flush=True)
 
-    # The clipboard names the files as soon as they are offered, so nothing
-    # copied earlier can be pasted while they are on their way.
+    # Once the host copies something else, what it offered before is gone.
+    client.click(640, 360)
+    client.chord(29, 46)
+    host.copy(selection.encode(), "text/uri-list")
+    time.sleep(.5)
+    host.copy(b"newer text")
+    assert client.paste() == b"newer text"
+    client.click(640, 360)
+    client.chord(29, 46)
+    host.copy(selection.encode(), "text/uri-list")
+    time.sleep(.5)
+    host.copy(b"not shared", "x-kde-passwordManagerHint")
+    time.sleep(.5)
+    try:
+        raise AssertionError(f"an older copy stayed: {client.paste('text/uri-list')}")
+    except sp.CalledProcessError:
+        pass
+    print("a newer host copy removes what it offered before OK", flush=True)
+
+    # A right-click paste on the host, folders and long selections.
+    folder = work/"写真 フォルダー"
+    (folder/"中/空").mkdir(parents=True)
+    (folder/"中/a.txt").write_text("a")
+    (folder/"link").symlink_to(files[0])
+    many = work/"many"
+    many.mkdir()
+    for i in range(200):
+        (many/f"{i:03}.txt").write_text(str(i))
+    taker, taken = recorder("taker", "--paste")
+
+    def check_folder(copy):
+        assert copy.name == folder.name, copy
+        assert (copy/"中/a.txt").read_text() == "a" and (copy/"中/空").is_dir()
+        assert not (copy/"link").exists() and not (copy/"link").is_symlink()
+
+    client.copy(folder.as_uri().encode(), "text/uri-list")
+    client.click(640, 360)
+    press(640, 360, 273)
+    wait_for(lambda: pastes(taken), timeout=40)
+    check_folder(Path(pastes(taken)[0][0]))
+    print("right-click paste on the host takes a local folder OK", flush=True)
+    sources = sorted(many.iterdir())
+    client.copy("\n".join(f.as_uri() for f in sources).encode(), "text/uri-list")
+    client.click(640, 360)
+    client.chord(29, 47)
+    wait_for(lambda: len(pastes(taken)) == 2, timeout=60)
+    copies = [Path(c) for c in pastes(taken)[1]]
+    assert [c.name for c in copies] == [f.name for f in sources]
+    assert copies[199].read_text() == "199"
+    print("200 files paste on the host OK", flush=True)
+    client.click(640, 360)
+    client.chord(29, 46)
+    host.copy(folder.as_uri().encode(), "text/uri-list")
+    time.sleep(1)
+    copies = pasted(client)
+    assert len(copies) == 1
+    check_folder(copies[0])
+    taker.terminate()
+    taker.wait(timeout=6)
+    print("a host folder pastes here without its links OK", flush=True)
+
+    # A paste gets the files as they are now, and every way of copying counts.
+    note = work/"changing.txt"
+    note.write_text("first")
+    client.click(640, 360)
+    host.copy(note.as_uri().encode(), "text/uri-list")  # no key, no menu
+    time.sleep(1)
+    assert [c.read_text() for c in pasted(client)] == ["first"]
+    note.write_text("second, longer")
+    time.sleep(3.5)
+    assert [c.read_text() for c in pasted(client)] == ["second, longer"]
+    cut = f"cut\n{note.as_uri()}".encode()
+    client.click(640, 360)
+    client.chord(29, 45)
+    host.copy(cut, mime)
+    time.sleep(1)
+    assert [c.read_text() for c in pasted(client)] == ["second, longer"]
+    assert note.exists()
+    print("a later paste gets the current file, and a cut can be taken OK", flush=True)
+
+    # The host copies while this viewer is not looking. A paste there then gets
+    # the host's copy, unless something was copied here in the meantime too.
+    def look_away(local=None):
+        away, keys = work/f"away-{time.time_ns()}.log", None
+        job = launch([binary.parent/"examples/input-logger", away], client.env, "away-window.log")
+        wait_for(lambda: away.exists() and "ready" in away.read_text(), timeout=30)
+        time.sleep(.5)
+        host.copy(b"copied on the host meanwhile")
+        if local:
+            client.copy(local.encode(), "text/plain;charset=utf-8")
+        time.sleep(.5)
+        job.terminate()
+        job.wait(timeout=6)
+        time.sleep(.5)
+        client.click(640, 360)
+        time.sleep(.5)
+        client.chord(29, 47)
+        time.sleep(1.5)
+        return host.paste()
+
+    client.copy(b"older local text", "text/plain;charset=utf-8")
+    client.click(640, 360)
+    time.sleep(.5)
+    assert look_away() == b"copied on the host meanwhile"
+    assert look_away("newer local text") == b"newer local text"
+    print("a copy made on the host while away is kept OK", flush=True)
+
+    # Nothing is sent for a large file until it is pasted.
     big = work/"big.bin"
     with big.open("wb") as output:
-        output.truncate(512 * 1024 * 1024)
+        output.truncate(128 * 1024 * 1024)
+    before = batches(client)
     client.click(640, 360)
     client.chord(29, 46)
     host.copy(big.as_uri().encode(), "text/uri-list")
-    wait_for(lambda: any(staged(client).glob(".partial-*")))
-    claimed = Path(unquote(urlsplit(client.paste("text/uri-list").decode().strip()).path))
-    assert claimed.parent.parent == staged(client) and claimed.name == big.name, claimed
-    assert not claimed.exists(), "arrived before the check: use a larger file"
-    wait_for(claimed.exists, timeout=60)
-    assert claimed.stat().st_size == big.stat().st_size
-    assert Path(unquote(urlsplit(client.paste("text/uri-list").decode().strip()).path)) == claimed
-    print("clipboard is claimed before the files arrive OK", flush=True)
+    time.sleep(2)
+    assert batches(client) == before and not list(staged(client).glob(".partial-*"))
+    copies = pasted(client, timeout=90)
+    assert copies[0].name == big.name and copies[0].stat().st_size == big.stat().st_size
+    print("a large file is fetched only when pasted OK", flush=True)
+
+    # A second paste made while the first is still arriving is served next.
+    first, second = work/"first.bin", work/"second.txt"
+    with first.open("wb") as output:
+        output.truncate(512 * 1024 * 1024)
+    second.write_text("second")
+    host.copy(first.as_uri().encode(), "text/uri-list")
+    time.sleep(1)
+    early = launch(["sh", "-c", 'exec wl-paste -n --type text/uri-list > "$1"', "sh",
+                    work/"early.uris"], client.env, "early-paste.log")
+    wait_for(lambda: list(staged(client).glob(".partial-*")), timeout=30)
+    host.copy(second.as_uri().encode(), "text/uri-list")
+    time.sleep(.5)
+    assert [c.read_text() for c in pasted(client, timeout=120)] == ["second"]
+    early.wait(timeout=60)
+    assert (work/"early.uris").read_text().split()[0].endswith("first.bin")
+    print("pastes made during a transfer are served in turn OK", flush=True)
+
+    # Cancelling the transfer on screen keeps what was asked for behind it.
+    slow, after = work/"slow.bin", work/"after.txt"
+    with slow.open("wb") as output:
+        output.truncate(1024 * 1024 * 1024)
+    after.write_text("after")
+
+    def paste_later(name):
+        return launch(["sh", "-c", 'exec wl-paste -n --type text/uri-list > "$1"', "sh",
+                       work/f"{name}.uris"], client.env, f"{name}-paste.log")
+
+    client.click(640, 360)
+    time.sleep(.5)
+    host.copy(slow.as_uri().encode(), "text/uri-list")
+    time.sleep(1)
+    dropped = paste_later("slow")
+    wait_for(lambda: list(staged(client).glob(".partial-*")), timeout=30)
+    host.copy(after.as_uri().encode(), "text/uri-list")
+    time.sleep(.5)
+    waiting = paste_later("after")
+    time.sleep(.5)
+    # Where the panel sits depends on the window: come at its button from below.
+    for y in range(704, 560, -12):
+        client.click(640, y)
+        time.sleep(.2)
+        if dropped.poll() is not None:
+            break
+    dropped.wait(timeout=30)
+    waiting.wait(timeout=60)
+    got = (work/"after.uris").read_text().split()
+    assert Path(unquote(urlsplit(got[0]).path)).read_text() == "after"
+    assert not (work/"slow.uris").read_text()
+    assert not list(staged(client).glob("tonari-*/slow.bin"))
+    print("cancelling a transfer keeps what waits behind it OK", flush=True)
+
+    # A paste the viewer will not serve is answered, so that later ones work.
+    refused = work/"refused.txt"
+    refused.write_text("refused")
+    taker, keys = recorder("refused")
+    client.copy(refused.as_uri().encode(), "text/uri-list")
+    client.click(640, 360)
+    client.chord(29, 47)
+    wait_for(lambda: "key v" in keys.read_text())
+    time.sleep(1)
+    client.chord(29, 56, 42, 44)  # view only
+    time.sleep(1)
+    before, asked = batches(host), time.monotonic()
+    try:
+        got = host.paste("text/uri-list", timeout=10)
+    except sp.CalledProcessError:
+        got = b""
+    assert got == b"" and time.monotonic() - asked < 8 and batches(host) == before
+    client.chord(29, 56, 42, 44)
+    time.sleep(1)
+    client.click(640, 360)
+    client.chord(29, 47)
+    time.sleep(1)
+    assert [c.read_text() for c in pasted(host)] == ["refused"]
+    taker.terminate()
+    taker.wait(timeout=6)
+    print("nothing crosses in view-only, and later pastes work OK", flush=True)
     client.click(640, 360)
     client.chord(29, 46)
     host.copy(selection.encode(), "text/uri-list")
@@ -747,10 +955,10 @@ def file_transfers():
     client.chord(125, 106)
 
     def drag_to(x):
-        client.move(320, 628)  # the file names on the receipt
+        client.move(475, 17)  # what the host copied, in the title bar
         client.call("NotifyPointerButton", "(ib)", (272, True))
         for _ in range(25):
-            client.call("NotifyPointerMotionRelative", "(dd)", ((x-320)/25, -10.))
+            client.call("NotifyPointerMotionRelative", "(dd)", ((x-475)/25, 14.))
             time.sleep(.03)
         client.call("NotifyPointerButton", "(ib)", (272, False))
         time.sleep(.4)
@@ -769,14 +977,58 @@ def file_transfers():
     wait_for(lambda: all((dest/n).exists() for n in again_names), timeout=40)
     assert sorted(p.name for p in dest.iterdir()) == sorted([f.name for f in files] + again_names)
     print("dropped files are numbered in one folder OK", flush=True)
+    # A file copied on one host pastes on the other, and nothing is fetched or
+    # sent before that paste.
+    note = work/"between.txt"
+    note.write_text("between")
+    taker, taken = recorder("between", "--paste", on=other)
+    before = batches(client)
+    client.click(320, 360)
+    client.chord(29, 46)
+    host.copy(note.as_uri().encode(), "text/uri-list")
+    time.sleep(1.5)
+    assert batches(client) == before
+    client.click(960, 360)
+    client.chord(29, 47)
+    wait_for(lambda: pastes(taken), timeout=40)
+    assert Path(pastes(taken)[0][0]).read_text() == "between"
+    assert batches(client) == before + 1
+    print("copy on one host and paste on the other OK", flush=True)
+    taker.terminate()
+    taker.wait(timeout=6)
     gui2.terminate()
     gui2.wait(timeout=6)
+
+    def drag(dx):
+        log = work/"input.log"
+        before = len(log.read_text().splitlines())
+        client.move(200, 360)
+        client.call("NotifyPointerButton", "(ib)", (272, True))
+        time.sleep(.2)
+        for _ in range(20):
+            client.call("NotifyPointerMotionRelative", "(dd)", (dx/20, 0.))
+            time.sleep(.03)
+        time.sleep(.3)
+        client.call("NotifyPointerButton", "(ib)", (272, False))
+        time.sleep(.6)
+        new = log.read_text().splitlines()[before:]
+        return [next(l.split(" at ")[1] for l in new if l.startswith(kind+" 1 at"))
+                for kind in ("button", "release")]
+
+    client.click(320, 360)
+    pressed, released = drag(250)  # stays over the video
+    assert pressed != released, (pressed, released)
+    pressed, released = drag(700)  # out over the other half of the screen
+    assert pressed == released, ("dropped on the host", pressed, released)
+    print("a drag pulled out of the window is called off OK", flush=True)
     client.click(320,360)
     client.chord(29, 56, 42, 44)
+    sent = batches(host)
     client.copy(selection.encode(), "text/uri-list")
     client.click(320, 360)
     client.chord(29, 47)
-    assert batches(host) == 1
+    time.sleep(1)
+    assert batches(host) == sent
     assert files[0].name not in (work/"server.log").read_text()+(work/"gui.log").read_text()
     print("file sharing disabled in view-only OK", flush=True)
 
@@ -790,17 +1042,19 @@ def file_transfers():
     client.click(320, 360)
     client.chord(29, 47)
     saved = staged(host)
+    launch(["wl-paste", "--type", "text/uri-list"], host.env, "waiting-paste.log")
     wait_for(lambda: any(saved.glob(".partial-*")))
     gui.kill()
     gui.wait(timeout=5)
     wait_for(lambda: not any(saved.glob(".partial-*")))
-    assert batches(host) == 1
+    assert batches(host) == sent
     gui = launch(args_client, client.env, "retry.log")
     wait_for(lambda: "display caps:" in (work/"retry.log").read_text(), timeout=30)
     client.copy(selection.encode(), "text/uri-list")
     client.click(640, 360)
     client.chord(29, 47)
-    wait_for(lambda: batches(host) == 2, timeout=30)
+    pasted(host)
+    assert batches(host) == sent + 1
     newest = max(saved.glob("tonari-*"), key=lambda p: p.stat().st_ctime_ns)
     assert (newest/files[0].name).read_bytes() == files[0].read_bytes()
     print("interruption, cleanup and retry without overwrite OK", flush=True)
@@ -812,20 +1066,18 @@ def file_transfers():
     again = work/"again.txt"
     again.write_text("again")
     # A window on the host that records the keys it is given.
-    keys = work/"newer-keys.log"
-    recorder = launch([binary.parent/"examples/input-logger", keys], host.env, "newer-window.log")
-    wait_for(lambda: keys.exists() and "ready" in keys.read_text(), timeout=30)
+    taker, keys = recorder("newer")
     client.click(640, 360)
     before = batches(host)
     host.copy(cut, mime)
     client.chord(29, 47)
     wait_for(lambda: "key v" in keys.read_text())
     assert host.paste(mime) == cut and batches(host) == before
-    recorder.terminate()
-    recorder.wait(timeout=6)
+    taker.terminate()
+    taker.wait(timeout=6)
     print("a newer host copy is not replaced on paste OK", flush=True)
     # A newer local copy wins again. Pasting it twice sends it only once,
-    # also after the window lost focus and the host dropped its clipboard.
+    # also after the window lost and regained focus.
     client.copy(again.as_uri().encode(), "text/uri-list")
     client.click(640, 360)
     def host_has_again():
@@ -835,8 +1087,8 @@ def file_transfers():
             return False
 
     client.chord(29, 47)
-    wait_for(lambda: batches(host) == before + 1)
-    wait_for(host_has_again)
+    wait_for(host_has_again)  # asking is what sends it
+    assert batches(host) == before + 1
     client.chord(29, 47)
     time.sleep(1)
     assert batches(host) == before + 1
@@ -844,8 +1096,6 @@ def file_transfers():
     elsewhere = launch([binary.parent/"examples/input-logger", ready], client.env, "elsewhere-window.log")
     wait_for(lambda: ready.exists() and "ready" in ready.read_text(), timeout=30)
     time.sleep(1)
-    host.copy(b"text", "text/plain;charset=utf-8")
-    assert not host_has_again()
     elsewhere.terminate()
     elsewhere.wait(timeout=6)
     time.sleep(1)
@@ -858,18 +1108,16 @@ def file_transfers():
     # video: the paste happens and typing still reaches the host.
     under = work/"under.bin"
     under.write_bytes(os.urandom(48 * 1024 * 1024))
-    keys = work/"under-keys.log"
-    recorder = launch([binary.parent/"examples/input-logger", keys], host.env, "under-window.log")
-    wait_for(lambda: keys.exists() and "ready" in keys.read_text(), timeout=30)
+    taker, keys = recorder("under", "--paste")
     client.copy(under.as_uri().encode(), "text/uri-list")
     client.click(640, 360)
     client.click(640, 630)
     client.chord(29, 47)
-    wait_for(lambda: "key v" in keys.read_text(), timeout=60)
+    wait_for(lambda: pastes(keys), timeout=60)
     client.chord(30)
     wait_for(lambda: "key a" in keys.read_text())
-    recorder.terminate()
-    recorder.wait(timeout=6)
+    taker.terminate()
+    taker.wait(timeout=6)
     print("a panel under the pointer keeps the keyboard on the host OK", flush=True)
     gui.terminate()
     server.terminate()

@@ -1,12 +1,16 @@
 //! Focus-scoped clipboard exchange on the authenticated control channel.
 //! A client sends local data only on a paste gesture or a drop. A host reports
-//! new selections, never the selection present at attach time.
+//! new selections, never the selection present at attach time. Files cross only
+//! when something on the other computer asks for them.
 use std::cell::{Cell, RefCell};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use gtk4::{gdk, gio, glib, prelude::*};
+use gtk4::{gdk, gio, glib, prelude::*, subclass::prelude::*};
 use serde::{Deserialize, Serialize};
 
 use crate::files;
@@ -14,6 +18,8 @@ use crate::mutter::{RD_BUS, RD_SESSION};
 use crate::proto::Msg;
 
 const MAX: usize = 1024 * 1024;
+/// A list of file names, which can be long.
+const LIST: usize = 8 * 1024 * 1024;
 const BLOCK: usize = 24 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const TEXT: &[&str] = &[
@@ -23,6 +29,9 @@ const TEXT: &[&str] = &[
     "text/plain",
 ];
 const PNG: &[&str] = &["image/png"];
+/// Marks a viewer's offer of its host's files, with a number so that two
+/// offers differ. Reading such a list fetches the files.
+const OFFER: &str = "application/x-tonari-offer-";
 
 /// GNOME can permit an authenticated mirror of its lock screen. The desktop
 /// clipboard must stay private while the screen shield is active, even when
@@ -211,7 +220,7 @@ impl Incoming {
     }
 }
 
-async fn read(stream: &gio::InputStream) -> Option<Vec<u8>> {
+async fn read(stream: &gio::InputStream, limit: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     loop {
         let bytes = stream
@@ -221,7 +230,7 @@ async fn read(stream: &gio::InputStream) -> Option<Vec<u8>> {
         if bytes.is_empty() {
             break;
         }
-        if buf.len() + bytes.len() > MAX {
+        if buf.len() + bytes.len() > limit {
             return None;
         }
         buf.extend_from_slice(&bytes);
@@ -232,15 +241,104 @@ async fn read(stream: &gio::InputStream) -> Option<Vec<u8>> {
 pub enum Selection {
     Bytes(Content),
     Files(Vec<PathBuf>),
+    /// Files still on the other computer, fetched once something pastes them.
+    Pending,
+}
+
+/// Where the files a paste asked for will be, or None if they cannot be had.
+pub type Fetching = Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>>>>;
+
+mod provider {
+    use super::*;
+
+    type Fetch = Rc<dyn Fn() -> Fetching>;
+
+    #[derive(Default)]
+    pub struct HostFiles {
+        pub id: Cell<u64>,
+        pub fetch: RefCell<Option<Fetch>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for HostFiles {
+        const NAME: &'static str = "TonariHostFiles";
+        type Type = super::HostFiles;
+        type ParentType = gdk::ContentProvider;
+    }
+    impl ObjectImpl for HostFiles {}
+    impl ContentProviderImpl for HostFiles {
+        fn formats(&self) -> gdk::ContentFormats {
+            let mark = format!("{OFFER}{}-{}", std::process::id(), self.id.get());
+            gdk::ContentFormats::new(&[files::URIS, &mark])
+        }
+
+        // Nothing to hand to a clipboard manager: asking would fetch the files.
+        fn storable_formats(&self) -> gdk::ContentFormats {
+            gdk::ContentFormats::new(&[])
+        }
+
+        fn write_mime_type_future(
+            &self,
+            mime: &str,
+            stream: &gio::OutputStream,
+            priority: glib::Priority,
+        ) -> Pin<Box<dyn Future<Output = Result<(), glib::Error>> + 'static>> {
+            let fetch = self.fetch.borrow().clone();
+            let mime = mime.to_string();
+            let stream = stream.clone();
+            Box::pin(async move {
+                if mime != files::URIS {
+                    return Ok(());
+                }
+                let paths = match fetch {
+                    Some(fetch) => fetch().await,
+                    None => None,
+                };
+                let paths = paths.ok_or_else(|| {
+                    glib::Error::new(gio::IOErrorEnum::Cancelled, "the files were not received")
+                })?;
+                stream
+                    .write_all_future(files::selection(&paths, &mime), priority)
+                    .await
+                    .map(|_| ())
+                    .map_err(|(_, e)| e)
+            })
+        }
+    }
+}
+
+glib::wrapper! {
+    /// Files copied on the host: a clipboard or drag source that fetches them
+    /// only when something on this computer takes them.
+    pub struct HostFiles(ObjectSubclass<provider::HostFiles>) @extends gdk::ContentProvider;
+}
+
+impl HostFiles {
+    pub fn new(id: u64, fetch: impl Fn() -> Fetching + 'static) -> Self {
+        let files: Self = glib::Object::new();
+        files.imp().id.set(id);
+        files.imp().fetch.replace(Some(Rc::new(fetch)));
+        files
+    }
+
+    pub fn id(&self) -> u64 {
+        self.imp().id.get()
+    }
 }
 
 /// Tells a new local copy from the one seen before. Wayland re-announces the
 /// same selection on every focus change, so change signals cannot.
-#[derive(PartialEq)]
+/// Size, modification time, inode and change time. Unlike the first two, the
+/// change time cannot be set back after the content was replaced.
+type FileState = (u64, SystemTime, u64, i64, i64);
+
+#[derive(Clone, PartialEq)]
 pub enum Stamp {
     Empty,
     Bytes(Format, Vec<u8>),
-    Files(Vec<(PathBuf, Option<(u64, SystemTime)>)>),
+    Files(Vec<(PathBuf, Option<FileState>)>),
+    /// The host's files, offered here under this id.
+    Offered(u64),
     Other(Vec<String>),
 }
 
@@ -248,6 +346,14 @@ impl Stamp {
     /// Files put on the clipboard before they have arrived.
     pub fn claimed(paths: &[PathBuf]) -> Self {
         Self::Files(paths.iter().map(|p| (p.clone(), None)).collect())
+    }
+
+    /// The same thing as the user chose it, whatever happened to the files.
+    pub fn same_choice(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Files(a), Self::Files(b)) => a.iter().map(|f| &f.0).eq(b.iter().map(|f| &f.0)),
+            _ => self == other,
+        }
     }
 
     /// Like ==, but a file seen before it existed matches it afterwards.
@@ -269,7 +375,10 @@ impl Stamp {
                 .iter()
                 .map(|p| {
                     let meta = p.metadata().ok();
-                    let state = meta.and_then(|m| Some((m.len(), m.modified().ok()?)));
+                    let state = meta.and_then(|m| {
+                        let changed = (m.ino(), m.ctime(), m.ctime_nsec());
+                        Some((m.len(), m.modified().ok()?, changed.0, changed.1, changed.2))
+                    });
                     (p.clone(), state)
                 })
                 .collect(),
@@ -328,12 +437,15 @@ impl Selection {
         match self {
             Self::Bytes(content) => content.0.types(),
             Self::Files(_) => &[files::COPY, files::URIS],
+            // Alone, so that nothing reads it before there is a paste.
+            Self::Pending => &[files::URIS],
         }
     }
     fn bytes(&self, mime: &str) -> Vec<u8> {
         match self {
             Self::Bytes(content) => content.1.clone(),
             Self::Files(paths) => files::selection(paths, mime),
+            Self::Pending => Vec::new(),
         }
     }
 }
@@ -366,22 +478,64 @@ async fn read_selection(
     format: Option<Format>,
     mime: &str,
     skip_cut: bool,
-) -> Option<Selection> {
-    let data = read(stream).await?;
+) -> Option<(Selection, bool)> {
+    let limit = if format.is_some() { MAX } else { LIST };
+    let data = read(stream, limit).await?;
+    let cut = mime == files::COPY && data.starts_with(b"cut");
     // A cut is a move within one computer: never send it across.
-    if skip_cut && mime == files::COPY && data.starts_with(b"cut") {
+    if skip_cut && cut {
         return None;
     }
-    match format {
-        Some(f) => f.valid(&data).then_some(Selection::Bytes(Content(f, data))),
-        None => Some(Selection::Files(
-            files::parse(mime, &data).unwrap_or_default(),
-        )),
+    let selection = match format {
+        Some(f) => f
+            .valid(&data)
+            .then_some(Selection::Bytes(Content(f, data)))?,
+        None => Selection::Files(files::parse(mime, &data).unwrap_or_default()),
+    };
+    Some((selection, cut))
+}
+
+/// Whether the files on a local clipboard were cut rather than copied.
+pub async fn is_cut(clipboard: gdk::Clipboard) -> bool {
+    if clipboard.content().and_downcast::<HostFiles>().is_some()
+        || !clipboard.formats().contain_mime_type(files::COPY)
+    {
+        return false;
     }
+    let read = async {
+        let (stream, _) = clipboard
+            .read_future(&[files::COPY], glib::Priority::DEFAULT)
+            .await
+            .ok()?;
+        read(&stream, LIST).await
+    };
+    glib::future_with_timeout(TIMEOUT, read)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|data| data.starts_with(b"cut"))
+}
+
+/// Whether this is another viewer's offer of its host's files.
+pub fn is_offer(stamp: &Stamp) -> bool {
+    matches!(stamp, Stamp::Other(types) if types.iter().any(|t| t.starts_with(OFFER)))
+}
+
+/// The files of such an offer, however long they take to arrive.
+pub async fn offered_files(clipboard: gdk::Clipboard) -> Option<Vec<PathBuf>> {
+    let (stream, _) = clipboard
+        .read_future(&[files::URIS], glib::Priority::DEFAULT)
+        .await
+        .ok()?;
+    files::parse(files::URIS, &read(&stream, LIST).await?)
 }
 
 /// The shareable local selection, if any, and what identifies it.
 pub async fn local(clipboard: gdk::Clipboard) -> (Option<Selection>, Stamp) {
+    // Reading our own offer of the host's files would fetch them.
+    if let Some(offered) = clipboard.content().and_downcast::<HostFiles>() {
+        return (None, Stamp::Offered(offered.id()));
+    }
     let mut types: Vec<String> = clipboard
         .formats()
         .mime_types()
@@ -389,6 +543,10 @@ pub async fn local(clipboard: gdk::Clipboard) -> (Option<Selection>, Stamp) {
         .map(|m| m.to_string())
         .collect();
     types.sort();
+    // Another viewer's offer is only read when something takes the files.
+    if types.iter().any(|t| t.starts_with(OFFER)) {
+        return (None, Stamp::Other(types));
+    }
     let data = glib::future_with_timeout(TIMEOUT, async {
         let (format, mime) = choose(&types, true)?;
         let (stream, _) = clipboard
@@ -399,12 +557,14 @@ pub async fn local(clipboard: gdk::Clipboard) -> (Option<Selection>, Stamp) {
     })
     .await
     .ok()
-    .flatten();
+    .flatten()
+    .map(|(selection, _)| selection);
     let stamp = match &data {
         Some(Selection::Bytes(content)) => content.stamp(),
         Some(Selection::Files(paths)) => Stamp::files(paths),
-        None if types.is_empty() => Stamp::Empty,
-        None => Stamp::Other(types),
+        // Reading never yields Pending.
+        Some(Selection::Pending) | None if types.is_empty() => Stamp::Empty,
+        Some(Selection::Pending) | None => Stamp::Other(types),
     };
     (data, stamp)
 }
@@ -453,11 +613,50 @@ impl Session {
 }
 
 pub enum Change {
-    /// Something on the host was copied or cut.
-    Owner,
+    /// Something on the host was copied or cut, or its clipboard was emptied.
+    /// `files` says that what was copied are files.
+    Owner { cleared: bool, files: bool },
     /// Content to forward. The id names the Ctrl+C that asked for files.
-    Data(Selection, Option<u64>),
+    Data(Selection, Option<u64>, bool),
+    /// Something on the host is pasting the announced files.
+    Wanted(Waiting),
 }
+
+/// A paste on the host, waiting for its list of files. Dropping it gives the
+/// pasting application nothing.
+pub struct Waiting {
+    session: Session,
+    serial: u32,
+    stream: gio_unix::OutputStream,
+}
+
+impl Waiting {
+    pub fn finish(self, paths: Option<&[PathBuf]>) {
+        let data = paths.map(|p| files::selection(p, files::URIS));
+        glib::spawn_future_local(async move {
+            let written = match data {
+                Some(data) => matches!(
+                    glib::future_with_timeout(
+                        TIMEOUT,
+                        self.stream.write_all_future(data, glib::Priority::DEFAULT)
+                    )
+                    .await,
+                    Ok(Ok((_, _, None)))
+                ),
+                None => false,
+            };
+            let _ = self.stream.close(gio::Cancellable::NONE);
+            // Fails harmlessly if the viewer lost focus meanwhile.
+            self.session.notify(
+                "SelectionWriteDone",
+                Some(&(self.serial, written).to_variant()),
+            );
+        });
+    }
+}
+
+/// Ids of batches the host lists by itself start here, clear of the viewer's.
+pub const HOST_ID: u64 = 1 << 52;
 
 pub struct Host {
     session: Session,
@@ -465,14 +664,22 @@ pub struct Host {
     selection: Rc<RefCell<Option<Selection>>>,
     request: Rc<Cell<Option<(u64, Instant)>>>,
     revision: Rc<Cell<u64>>,
+    /// The viewer is looking elsewhere: note that something was copied, but
+    /// read and send nothing.
+    paused: Rc<Cell<bool>>,
+    missed: Rc<Cell<bool>>,
     _signals: Vec<gio::SignalSubscription>,
     reader: Rc<RefCell<Option<glib::JoinHandle<()>>>>,
 }
 
 impl Host {
+    /// A viewer that fetches files only when they are pasted is told about every
+    /// copy of files, cuts too. Older viewers receive files at once, so theirs
+    /// must have been asked for, and a cut is never sent.
     pub fn enable(
         bus: &gio::DBusConnection,
         path: &str,
+        list_files: bool,
         send: impl Fn(Change) + 'static,
     ) -> Result<Self, glib::Error> {
         let session = Session(bus.clone(), path.into());
@@ -496,12 +703,17 @@ impl Host {
         let request: Rc<Cell<Option<(u64, Instant)>>> = Rc::default();
         let reader: Rc<RefCell<Option<glib::JoinHandle<()>>>> = Rc::default();
         let revision = Rc::new(Cell::new(0));
+        let paused = Rc::new(Cell::new(false));
+        let missed = Rc::new(Cell::new(false));
+        let send = Rc::new(send);
         let owner = {
             let revision = revision.clone();
             let request = request.clone();
             let session = session.clone();
-            let send = Rc::new(send);
+            let send = send.clone();
             let reader = reader.clone();
+            let paused = paused.clone();
+            let missed = missed.clone();
             bus.subscribe_to_signal(
                 Some(RD_BUS),
                 Some(RD_SESSION),
@@ -518,38 +730,53 @@ impl Host {
                         return;
                     }
                     revision.set(revision.get() + 1);
-                    send(Change::Owner);
                     // Mutter's RemoteDesktop interface can wrap the array in
                     // a single-element tuple, unlike the Clipboard interface.
-                    let Some(types) = opts.lookup_value("mime-types", None).and_then(|v| {
+                    let types = opts.lookup_value("mime-types", None).and_then(|v| {
                         v.get::<Vec<String>>()
                             .or_else(|| v.get::<(Vec<String>,)>().map(|t| t.0))
-                    }) else {
+                    });
+                    let cleared = types.as_ref().is_none_or(Vec::is_empty);
+                    if paused.get() {
+                        missed.set(missed.get() || !cleared);
+                        return;
+                    }
+                    let files = types
+                        .as_ref()
+                        .is_some_and(|t| matches!(choose(t, true), Some((None, _))));
+                    send(Change::Owner { cleared, files });
+                    let Some(types) = types else {
                         return;
                     };
                     let id = request
                         .take()
                         .filter(|(_, t)| t.elapsed() < TIMEOUT)
                         .map(|(id, _)| id);
-                    let Some((format, mime)) = choose(&types, id.is_some()) else {
+                    let Some((format, mime)) = choose(&types, list_files || id.is_some()) else {
                         return;
                     };
                     let session = session.clone();
                     let send = send.clone();
+                    let id = id.or_else(|| {
+                        (list_files && format.is_none()).then(|| {
+                            static NEXT: AtomicU64 = AtomicU64::new(HOST_ID);
+                            NEXT.fetch_add(1, Ordering::Relaxed)
+                        })
+                    });
                     *reader.borrow_mut() = Some(glib::spawn_future_local(async move {
-                        if let Ok(Some(data)) = glib::future_with_timeout(TIMEOUT, async {
+                        if let Ok(Some((data, cut))) = glib::future_with_timeout(TIMEOUT, async {
                             let fd = session.pipe("SelectionRead", (mime,).to_variant()).await?;
                             read_selection(
                                 gio_unix::InputStream::take_fd(fd).upcast_ref(),
                                 format,
                                 mime,
-                                true,
+                                !list_files,
                             )
                             .await
                         })
                         .await
                         {
-                            send(Change::Data(data, id));
+                            send(Change::Data(data, id, cut));
                         }
                     }));
                 },
@@ -571,6 +798,24 @@ impl Host {
                         return;
                     };
                     let slot = selection.borrow();
+                    if matches!(*slot, Some(Selection::Pending)) && mime == files::URIS {
+                        // Open the pipe now: mutter drops a request left
+                        // unanswered for 15 s, but an open pipe can wait as
+                        // long as the files take.
+                        let session = session.clone();
+                        let send = send.clone();
+                        glib::spawn_future_local(async move {
+                            let args = (serial,).to_variant();
+                            if let Some(fd) = session.pipe("SelectionWrite", args).await {
+                                send(Change::Wanted(Waiting {
+                                    session,
+                                    serial,
+                                    stream: gio_unix::OutputStream::take_fd(fd),
+                                }));
+                            }
+                        });
+                        return;
+                    }
                     let Some(data) = slot
                         .as_ref()
                         .filter(|c| writers.get() < 4 && c.types().contains(&mime.as_str()))
@@ -609,6 +854,8 @@ impl Host {
             selection,
             request,
             revision,
+            paused,
+            missed,
             incoming: Incoming::default(),
             _signals: vec![owner, transfer],
             reader,
@@ -618,6 +865,30 @@ impl Host {
     pub fn receive(&mut self, chunk: Chunk) {
         if let Some(data) = self.incoming.push(chunk) {
             self.publish(Selection::Bytes(data), |_| {});
+        }
+    }
+
+    /// Stop watching for this viewer, and remember whether something new was
+    /// copied meanwhile. What was published stays on the clipboard.
+    pub fn pause(&self) {
+        self.paused.set(true);
+        self.request.set(None);
+        if let Some(task) = self.reader.borrow_mut().take() {
+            task.abort();
+        }
+    }
+
+    /// Watch again. True if something was copied since pause.
+    pub fn resume(&self) -> bool {
+        self.paused.set(false);
+        self.missed.replace(false)
+    }
+
+    /// The announced files are here: later pastes need not ask again.
+    pub fn arrived(&self, paths: &[PathBuf]) {
+        let mut slot = self.selection.borrow_mut();
+        if matches!(*slot, Some(Selection::Pending)) {
+            *slot = Some(Selection::Files(paths.to_vec()));
         }
     }
 
@@ -733,10 +1004,28 @@ mod tests {
         assert!(!newer.keeps_host(&text("a")));
         newer.clear();
         assert!(!newer.keeps_host(&text("c")));
+        // A rewrite of the same length with the old time put back is noticed.
+        let file = std::env::temp_dir().join(format!("tonari-stamp-{}", std::process::id()));
+        std::fs::write(&file, "AAAA").unwrap();
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let before = Stamp::files(std::slice::from_ref(&file));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, "BBBB").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert!(before != Stamp::files(std::slice::from_ref(&file)));
+        std::fs::remove_file(&file).unwrap();
         // Claimed before it arrived, then found with its size and date.
         let path = [PathBuf::from("/nonexistent/tonari")];
         newer.mirrored(Stamp::claimed(&path));
-        let arrived = Stamp::Files(vec![(path[0].clone(), Some((1, std::time::UNIX_EPOCH)))]);
+        let arrived = Stamp::Files(vec![(
+            path[0].clone(),
+            Some((1, std::time::UNIX_EPOCH, 0, 0, 0)),
+        )]);
         assert!(newer.keeps_host(&arrived));
         assert!(!newer.keeps_host(&Stamp::claimed(&[PathBuf::from("/other")])));
         assert!(choose(&[files::URIS, "text/plain"], false).is_none());

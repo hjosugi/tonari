@@ -158,6 +158,9 @@ pub enum Msg {
         fec: bool,
         #[serde(default)]
         mirror: bool,
+        /// The viewer takes folders, and files only when they are pasted.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        on_demand: bool,
     },
     /// Absolute pointer position in stream pixels.
     #[serde(rename = "m")]
@@ -230,6 +233,9 @@ pub enum Msg {
         clipboard: bool,
         #[serde(default)]
         files: bool,
+        /// The host takes folders, and files only when they are pasted.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        on_demand: bool,
         #[serde(default)]
         cursor: bool,
         #[serde(default)]
@@ -258,7 +264,18 @@ pub enum Msg {
     /// Server -> client: something on the host was copied or cut. A paste must
     /// not replace it with the older copy on the client.
     #[serde(rename = "clip-owner")]
-    ClipboardOwner,
+    ClipboardOwner {
+        /// Nothing took its place: the clipboard was emptied.
+        #[serde(default)]
+        cleared: bool,
+        /// It happened while the viewer did not share this clipboard, so the
+        /// viewer cannot tell whether its own copy came before or after.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        away: bool,
+        /// Files were copied, and this host does not hand files over.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refused: bool,
+    },
     #[serde(rename = "files")]
     Files { id: u64, op: crate::files::Op },
     #[serde(rename = "clip")]
@@ -500,6 +517,7 @@ mod tests {
                 repair: true,
                 fec: true,
                 mirror: true,
+                on_demand: true,
             },
             Msg::Motion { x: 1.5, y: 2.0 },
             Msg::Button { b: 272, p: true },
@@ -522,12 +540,23 @@ mod tests {
             Msg::InputOnly,
             Msg::Pause,
             Msg::Bye,
+            Msg::ClipboardOwner {
+                cleared: true,
+                away: false,
+                refused: false,
+            },
+            Msg::ClipboardOwner {
+                cleared: false,
+                away: true,
+                refused: true,
+            },
             Msg::Ready {
                 codec: "h264".into(),
                 position: None,
                 monitor: None,
                 clipboard: true,
                 files: true,
+                on_demand: true,
                 cursor: true,
                 input_only: true,
                 max_kbps: 10_000,
@@ -608,7 +637,17 @@ mod tests {
                 edge: false,
                 repair: false,
                 fec: false,
-                mirror: false
+                mirror: false,
+                on_demand: false,
+            }]
+        );
+        // Older hosts send the owner notice without the flag.
+        assert_eq!(
+            r.feed(b"{\"t\":\"clip-owner\"}\n").unwrap(),
+            vec![Msg::ClipboardOwner {
+                cleared: false,
+                away: false,
+                refused: false
             }]
         );
     }

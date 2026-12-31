@@ -152,6 +152,27 @@ pub fn run(codec: Codec) -> anyhow::Result<bool> {
             "unavailable, this OpenSSL is older than 3.5 (connections use P-256)"
         }
     );
+    let config = crate::config::Config::load()?;
+    let on = |key| config.get_parsed("server", key).map(|v| v == Some(true));
+    println!(
+        "clipboard when this PC connects: {}",
+        if config.get_parsed("client", "clipboard")? == Some(true) {
+            "shared"
+        } else {
+            "not shared (turn it on in the viewer's settings)"
+        }
+    );
+    println!(
+        "files to and from viewers of this PC: {}",
+        if on("clipboard")? && on("files")? {
+            "on".into()
+        } else {
+            format!(
+                "off (set clipboard = true and files = true under [server] in {})",
+                crate::config::Config::path().display()
+            )
+        }
+    );
     println!(
         "codec checked: {} (use --codec h265 to check HEVC)",
         media::codec(c.name).map_or("?", |c| c.name)

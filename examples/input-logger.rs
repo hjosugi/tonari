@@ -3,6 +3,9 @@
 //!
 //!     cargo run --example input-logger -- /tmp/input.log [--clock] [--output=Meta-1]
 //!
+//! With --paste it takes the files on the clipboard at Ctrl+V and at a right
+//! click, as a file manager would, and logs where they are.
+//!
 //! With --clock it also redraws every frame and paints the current
 //! monotonic milliseconds, draw number and check word in three rows of
 //! 32 blocks, which `tonari probe --latency` reads from the decoded video.
@@ -18,6 +21,7 @@ fn main() -> glib::ExitCode {
         .expect("usage: input-logger FILE [--clock]");
     let clock = std::env::args().any(|a| a == "--clock");
     let output = std::env::args().find_map(|a| a.strip_prefix("--output=").map(str::to_owned));
+    let pastes = std::env::args().any(|a| a == "--paste");
     let app = gtk4::Application::builder()
         .application_id("io.github.hjosugi.tonari.InputLogger")
         .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
@@ -65,7 +69,39 @@ fn main() -> glib::ExitCode {
         let ctrl = gtk4::EventControllerLegacy::new();
         let l = log.clone();
         let motion = output.is_some();
+        let clipboard = window.clipboard();
         ctrl.connect_event(move |_, ev| {
+            let paste = match ev.event_type() {
+                gdk::EventType::KeyPress => ev.downcast_ref::<gdk::KeyEvent>().is_some_and(|k| {
+                    k.keyval().to_lower() == gdk::Key::v
+                        && k.modifier_state().contains(gdk::ModifierType::CONTROL_MASK)
+                }),
+                gdk::EventType::ButtonPress => ev
+                    .downcast_ref::<gdk::ButtonEvent>()
+                    .is_some_and(|b| b.button() == 3),
+                _ => false,
+            };
+            if pastes && paste {
+                let log = l.clone();
+                let files = clipboard
+                    .read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT);
+                glib::spawn_future_local(async move {
+                    let paths = files
+                        .await
+                        .ok()
+                        .and_then(|v| v.get::<gdk::FileList>().ok())
+                        .map(|list| {
+                            list.files()
+                                .iter()
+                                .filter_map(|f| f.path())
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join("|")
+                        });
+                    let line = paths.map_or("paste failed".into(), |p| format!("pasted {p}"));
+                    let _ = writeln!(log.borrow_mut(), "{line}");
+                });
+            }
             let line = match ev.event_type() {
                 gdk::EventType::MotionNotify if motion => {
                     ev.position().map(|(x, y)| format!("motion {x:.0},{y:.0}"))
@@ -81,6 +117,10 @@ fn main() -> glib::ExitCode {
                 gdk::EventType::ButtonPress => ev.downcast_ref::<gdk::ButtonEvent>().map(|b| {
                     let (x, y) = ev.position().unwrap_or_default();
                     format!("button {} at {x:.0},{y:.0}", b.button())
+                }),
+                gdk::EventType::ButtonRelease => ev.downcast_ref::<gdk::ButtonEvent>().map(|b| {
+                    let (x, y) = ev.position().unwrap_or_default();
+                    format!("release {} at {x:.0},{y:.0}", b.button())
                 }),
                 gdk::EventType::Scroll => ev
                     .downcast_ref::<gdk::ScrollEvent>()

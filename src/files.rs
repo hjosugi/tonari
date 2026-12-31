@@ -1,9 +1,9 @@
 //! One file batch per authenticated display. The worker owns the files. Only
 //! bounded messages cross the main loop, and credit returns after a disk write.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +14,13 @@ use serde::{Deserialize, Serialize};
 
 const BLOCK: usize = 36 * 1024;
 const WINDOW: usize = 16;
+/// What peers without folder support take: this many plain files.
 pub const MAX_FILES: usize = 128;
+/// Files and folders in one batch, counting what the folders hold.
+pub const MAX_ENTRIES: usize = 20_000;
+const MAX_DEPTH: usize = 32;
+/// Room for the message around one part of a long list.
+const PART: usize = crate::proto::MAX_LINE - 1024;
 const IDLE: Duration = Duration::from_secs(60);
 /// Clipboard copies are only a stepping stone to a paste. The original stays
 /// on the sending computer, so old ones are removed.
@@ -26,11 +32,19 @@ pub const URIS: &str = "text/uri-list";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
+    /// A path inside the batch, "/"-separated. A folder comes before what it
+    /// holds.
     pub name: String,
     size: u64,
     /// Seconds since 1970, or 0 when unknown.
     #[serde(default)]
     mtime: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dir: bool,
+}
+
+fn zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -41,9 +55,32 @@ pub enum Op {
     Offer {
         entries: Vec<Entry>,
         drop: bool,
+        /// Another part of this list follows.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+        /// Links and special files left out of the folders.
+        #[serde(default, skip_serializing_if = "zero")]
+        skipped: u64,
     },
     // Put the batch already uploaded under this id back on the clipboard.
     Reuse,
+    /// Client -> server: put files on the host's clipboard that are sent only
+    /// once something there pastes them.
+    Announce,
+    /// Send the files that were announced or listed, now.
+    Fetch,
+    /// Server -> client: files were copied there. Nothing is sent until Fetch.
+    Listed {
+        /// The first of them, and how many were selected.
+        name: String,
+        items: u64,
+        folder: bool,
+        /// Their size, unless folders are among them.
+        bytes: u64,
+        /// Cut, not copied. Pasting on the viewer still leaves them here.
+        #[serde(default)]
+        cut: bool,
+    },
     Ready,
     Data {
         offset: u64,
@@ -82,9 +119,13 @@ pub enum Failure {
 impl Failure {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Count => "一度に渡せるのは128件までです。分けるか、圧縮して送ってください",
-            Self::Type => "フォルダーとリンクは送れません。フォルダーは圧縮してください",
-            Self::Source => "読み取れないファイルがあります（権限がない、書き込み中、同じ名前）",
+            Self::Count => {
+                "一度に渡せるのは、フォルダーの中身も数えて2万件までです。分けるか、圧縮して送ってください"
+            }
+            Self::Type => "リンクや特殊なファイルは送れません",
+            Self::Source => {
+                "読み取れないファイルがあります（移動や削除、権限がない、書き込み中、同じ名前）"
+            }
             Self::Space => "保存先の空き容量が足りません",
             Self::Write => "受信したファイルを保存できませんでした",
             Self::Interrupted => "ファイル転送が中断されました。もう一度お試しください",
@@ -114,7 +155,7 @@ pub fn parse(mime: &str, bytes: &[u8]) -> Option<Vec<PathBuf>> {
     }
     let mut paths = vec![];
     for line in lines.filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        if paths.len() > MAX_FILES {
+        if paths.len() > MAX_ENTRIES {
             break;
         }
         if !line.starts_with("file:///") || line.contains('\0') {
@@ -147,11 +188,14 @@ pub enum Job {
     Send {
         paths: Vec<PathBuf>,
         drop: bool,
+        /// The peer takes folders and long lists.
+        tree: bool,
     },
     /// `into` is a staging batch for the clipboard. Without it the files are
-    /// kept in Downloads.
+    /// kept in Downloads. `more` parts of the list are still to come.
     Receive {
         entries: Vec<Entry>,
+        more: bool,
         into: Option<PathBuf>,
     },
 }
@@ -167,8 +211,10 @@ pub enum Event {
         folder: String,
         selected: bool,
         saved: String,
+        skipped: u64,
     },
-    Failed(Failure),
+    /// With the file at fault, when one was.
+    Failed(Failure, Option<String>),
 }
 
 pub struct Transfer {
@@ -179,6 +225,7 @@ pub struct Transfer {
 
 impl Transfer {
     pub fn start(id: u64, job: Job, mut handle: impl FnMut(Event) + 'static) -> Self {
+        // A sender stops at WINDOW blocks, and after each part of a long list.
         let (input, rx) = async_channel::bounded(WINDOW + 2);
         let (tx, output) = async_channel::bounded(WINDOW + 2);
         let worker = Worker { rx, tx };
@@ -186,8 +233,12 @@ impl Transfer {
             .name("file-transfer".into())
             .spawn(move || {
                 let result = match job {
-                    Job::Send { paths, drop } => worker.send(paths, drop),
-                    Job::Receive { entries, into } => {
+                    Job::Send { paths, drop, tree } => worker.send(paths, drop, tree),
+                    Job::Receive {
+                        entries,
+                        more,
+                        into,
+                    } => {
                         let staged = into.is_some();
                         let base = match into.as_deref().and_then(Path::parent) {
                             Some(base) => {
@@ -196,7 +247,7 @@ impl Transfer {
                             }
                             None => downloads(),
                         };
-                        worker.receive(entries, &base, into).map(|paths| {
+                        worker.receive(entries, more, &base, into).map(|paths| {
                             if staged && let Some(batch) = paths[0].parent() {
                                 let _ = File::create(batch.join(MARK));
                             }
@@ -205,7 +256,11 @@ impl Transfer {
                     }
                 };
                 let event = result.unwrap_or_else(|e| {
-                    Event::Failed(e.downcast::<Failure>().unwrap_or(Failure::Interrupted))
+                    let file = e.downcast_ref::<Culprit>().map(|c| c.0.clone());
+                    Event::Failed(
+                        e.downcast::<Failure>().unwrap_or(Failure::Interrupted),
+                        file,
+                    )
                 });
                 let _ = worker.tx.send_blocking(event);
             });
@@ -215,7 +270,7 @@ impl Transfer {
                     .await
                     .ok()
                     .and_then(Result::ok)
-                    .unwrap_or(Event::Failed(Failure::Interrupted));
+                    .unwrap_or(Event::Failed(Failure::Interrupted, None));
                 let done = !matches!(event, Event::Progress { .. } | Event::Wire(_));
                 handle(event);
                 if done {
@@ -290,32 +345,196 @@ fn expired(batch: &Path, age: Duration) -> bool {
         m.and_then(|m| m.modified())
             .is_ok_and(|t| t <= done + Duration::from_secs(1))
     };
-    old(done)
-        && untouched(Ok(meta))
-        && fs::read_dir(batch).is_ok_and(|all| all.flatten().all(|e| untouched(e.metadata())))
+    old(done) && untouched(Ok(meta)) && untouched_below(batch, &untouched)
+}
+
+fn untouched_below(dir: &Path, untouched: &impl Fn(std::io::Result<fs::Metadata>) -> bool) -> bool {
+    fs::read_dir(dir).is_ok_and(|all| {
+        all.flatten().all(|e| {
+            untouched(e.metadata())
+                && (!e.file_type().is_ok_and(|t| t.is_dir())
+                    || untouched_below(&e.path(), untouched))
+        })
+    })
+}
+
+/// What was selected, without reading any of it.
+pub fn list(paths: &[PathBuf], cut: bool) -> Result<Op, Failure> {
+    if paths.len() > MAX_ENTRIES {
+        return Err(Failure::Count);
+    }
+    let mut name = None;
+    let mut folder = false;
+    let mut bytes = 0_u64;
+    let mut items = 0;
+    for path in paths {
+        let meta = path.symlink_metadata().map_err(|_| Failure::Source)?;
+        if meta.is_dir() {
+            folder = true;
+        } else if meta.is_file() {
+            bytes = bytes.saturating_add(meta.len());
+        } else {
+            continue;
+        }
+        items += 1;
+        name = name.or(Some(path.file_name().and_then(|n| n.to_str())));
+    }
+    // Nothing but links and special files.
+    if items == 0 && !paths.is_empty() {
+        return Err(Failure::Type);
+    }
+    Ok(Op::Listed {
+        name: name.flatten().ok_or(Failure::Source)?.into(),
+        items,
+        folder,
+        bytes,
+        cut,
+    })
 }
 
 pub fn validate(entries: &[Entry]) -> Result<u64> {
-    ensure!((1..=MAX_FILES).contains(&entries.len()), "file count");
+    ensure!((1..=MAX_ENTRIES).contains(&entries.len()), "file count");
     let mut total = 0_u64;
-    for (i, entry) in entries.iter().enumerate() {
-        let name = &entry.name;
+    // Names seen so far, and whether each is a folder.
+    let mut seen = HashMap::new();
+    for entry in entries {
+        let name = entry.name.as_str();
         ensure!(
-            !name.is_empty()
-                && name.len() <= 255
-                && !matches!(name.as_str(), "." | "..")
-                && !name.contains('/')
-                && !name.contains(char::is_control)
-                && !entries[..i].iter().any(|e| e.name == *name),
+            name.len() <= 4000
+                && name.split('/').count() <= MAX_DEPTH
+                && name.split('/').all(|part| !part.is_empty()
+                    && part.len() <= 255
+                    && !matches!(part, "." | "..")
+                    && !part.contains(char::is_control)),
             "file name"
         );
+        if let Some((parent, _)) = name.rsplit_once('/') {
+            ensure!(seen.get(parent) == Some(&true), "no such folder");
+        }
+        ensure!(seen.insert(name, entry.dir).is_none(), "same name twice");
+        ensure!(!entry.dir || entry.size == 0, "folder size");
         total = total.checked_add(entry.size).context("batch size")?;
     }
-    ensure!(
-        serde_json::to_vec(entries)?.len() < crate::proto::MAX_LINE - 256,
-        "manifest"
-    );
     Ok(total)
+}
+
+/// One file or folder to send, as it was when the list was made.
+struct Source {
+    path: PathBuf,
+    entry: Entry,
+    identity: (u64, u64, Option<SystemTime>),
+}
+
+fn source(path: PathBuf, name: String, meta: &fs::Metadata) -> Source {
+    let dir = meta.is_dir();
+    Source {
+        identity: (meta.dev(), meta.ino(), meta.modified().ok()),
+        entry: Entry {
+            name,
+            size: if dir { 0 } else { meta.len() },
+            mtime: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs()),
+            dir,
+        },
+        path,
+    }
+}
+
+/// The file that stopped a transfer, by the name it had in the selection.
+#[derive(Debug)]
+struct Culprit(String);
+
+impl std::fmt::Display for Culprit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What the selected paths hold. Links are never followed: those inside a
+/// folder are left out and counted.
+fn scan(paths: &[PathBuf], tree: bool) -> Result<(Vec<Source>, u64)> {
+    if paths.is_empty() {
+        return Err(anyhow::anyhow!("empty").context(Failure::Source));
+    }
+    let limit = if tree { MAX_ENTRIES } else { MAX_FILES };
+    if paths.len() > limit {
+        return Err(anyhow::anyhow!("count").context(Failure::Count));
+    }
+    let mut found = Vec::new();
+    let mut skipped = 0;
+    for path in paths {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context(Failure::Source)?;
+        let meta = path
+            .symlink_metadata()
+            .context(Failure::Source)
+            .with_context(|| Culprit(name.into()))?;
+        // Left out like a link inside a folder, rather than losing the rest.
+        if tree && !meta.is_file() && !meta.is_dir() {
+            skipped += 1;
+            continue;
+        }
+        if !path.is_absolute() || !(meta.is_file() || tree && meta.is_dir()) {
+            return Err(anyhow::anyhow!("regular file").context(Failure::Type));
+        }
+        let mut walk = vec![source(path.clone(), name.into(), &meta)];
+        // Depth first, so a folder is listed before what it holds.
+        while let Some(next) = walk.pop() {
+            if next.entry.dir {
+                let mut children = fs::read_dir(&next.path)
+                    .and_then(|all| all.collect::<std::io::Result<Vec<_>>>())
+                    .context(Failure::Source)
+                    .with_context(|| Culprit(next.entry.name.clone()))?;
+                children.sort_by_key(|c| std::cmp::Reverse(c.file_name()));
+                for child in children {
+                    let meta = child.path().symlink_metadata().context(Failure::Source)?;
+                    if !meta.is_file() && !meta.is_dir() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let part = child.file_name();
+                    let part = part.to_str().context(Failure::Source)?;
+                    let name = format!("{}/{part}", next.entry.name);
+                    walk.push(source(child.path(), name, &meta));
+                }
+            }
+            found.push(next);
+            if found.len() + walk.len() > limit {
+                return Err(anyhow::anyhow!("count").context(Failure::Count));
+            }
+        }
+    }
+    // Nothing but links and special files were selected.
+    if found.is_empty() {
+        return Err(anyhow::anyhow!("nothing to send").context(Failure::Type));
+    }
+    Ok((found, skipped))
+}
+
+/// Split a long list so that each message stays within the line limit.
+fn parts(entries: Vec<Entry>) -> Result<Vec<Vec<Entry>>> {
+    let mut all = vec![vec![]];
+    let mut length = 0;
+    for entry in entries {
+        let n = serde_json::to_vec(&entry)?.len() + 1;
+        if length + n > PART && length > 0 {
+            all.push(vec![]);
+            length = 0;
+        }
+        length += n;
+        all.last_mut().unwrap().push(entry);
+    }
+    Ok(all)
+}
+
+/// The selected files and folders themselves, not what the folders hold.
+fn top(entries: &[Entry]) -> impl Iterator<Item = &Entry> {
+    entries.iter().filter(|e| !e.name.contains('/'))
 }
 
 struct Worker {
@@ -333,43 +552,24 @@ impl Worker {
         Ok(self.rx.recv_blocking()?)
     }
 
-    fn send(&self, paths: Vec<PathBuf>, drop: bool) -> Result<Event> {
-        if paths.is_empty() {
-            return Err(anyhow::anyhow!("empty").context(Failure::Source));
-        }
-        if paths.len() > MAX_FILES {
-            return Err(anyhow::anyhow!("count").context(Failure::Count));
-        }
-        let mut sources = Vec::new();
-        let mut entries = Vec::new();
-        for path in paths {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .context(Failure::Source)?;
-            if !path.is_absolute() || !path.symlink_metadata().context(Failure::Source)?.is_file() {
-                return Err(anyhow::anyhow!("regular file").context(Failure::Type));
-            }
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-                .context(Failure::Source)?;
-            let meta = file.metadata().context(Failure::Source)?;
-            ensure!(meta.is_file(), "regular file");
-            entries.push(Entry {
-                name: name.into(),
-                size: meta.len(),
-                mtime: meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs()),
-            });
-            sources.push((file, meta));
-        }
+    fn send(&self, paths: Vec<PathBuf>, drop: bool, tree: bool) -> Result<Event> {
+        let (sources, skipped) = scan(&paths, tree)?;
+        let entries: Vec<_> = sources.iter().map(|s| s.entry.clone()).collect();
         let total = validate(&entries).context(Failure::Source)?;
-        self.output(Event::Wire(Op::Offer { entries, drop }))?;
+        let parts = parts(entries)?;
+        let count = parts.len();
+        for (index, entries) in parts.into_iter().enumerate() {
+            let more = index + 1 < count;
+            self.output(Event::Wire(Op::Offer {
+                entries,
+                drop,
+                more,
+                skipped,
+            }))?;
+            if more {
+                ensure!(matches!(self.next()?, Op::Ack(0)), "rejected");
+            }
+        }
         ensure!(matches!(self.next()?, Op::Ready), "rejected");
         let mut hash = Hasher::new(MessageDigest::sha256())?;
         let mut buf = vec![0; BLOCK];
@@ -382,7 +582,28 @@ impl Worker {
             self.output(Event::Progress { written: n, total })?;
             Ok(n)
         };
-        for (mut file, meta) in sources {
+        for source in sources.iter().filter(|s| !s.entry.dir) {
+            let culprit = || Culprit(source.entry.name.clone());
+            // Opened one at a time: a folder can hold more files than a
+            // process may keep open.
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&source.path)
+                .context(Failure::Source)
+                .with_context(culprit)?;
+            let meta = file
+                .metadata()
+                .context(Failure::Source)
+                .with_context(culprit)?;
+            if !meta.is_file()
+                || (meta.dev(), meta.ino(), meta.modified().ok()) != source.identity
+                || meta.len() != source.entry.size
+            {
+                return Err(anyhow::anyhow!("changed")
+                    .context(Failure::Source)
+                    .context(culprit()));
+            }
             let mut left = meta.len();
             while left > 0 {
                 if pending.len() == WINDOW {
@@ -390,7 +611,9 @@ impl Worker {
                 }
                 let count = left.min(BLOCK as u64) as usize;
                 let bytes = &mut buf[..count];
-                file.read_exact(bytes).context(Failure::Source)?;
+                file.read_exact(bytes)
+                    .context(Failure::Source)
+                    .with_context(culprit)?;
                 hash.update(bytes)?;
                 self.output(Event::Wire(Op::Data {
                     offset,
@@ -402,7 +625,9 @@ impl Worker {
             }
             let now = file.metadata()?;
             if now.len() != meta.len() || now.modified()? != meta.modified()? {
-                return Err(anyhow::anyhow!("changed").context(Failure::Source));
+                return Err(anyhow::anyhow!("changed")
+                    .context(Failure::Source)
+                    .context(culprit()));
             }
         }
         while let Some(next) = pending.pop_front() {
@@ -434,22 +659,43 @@ impl Worker {
             folder,
             selected,
             saved,
+            skipped,
         })
     }
 
     fn receive(
         &self,
-        entries: Vec<Entry>,
+        mut entries: Vec<Entry>,
+        mut more: bool,
         base: &Path,
         into: Option<PathBuf>,
     ) -> Result<Vec<PathBuf>> {
+        while more {
+            self.output(Event::Wire(Op::Ack(0)))?;
+            let Op::Offer {
+                entries: part,
+                more: next,
+                ..
+            } = self.next()?
+            else {
+                anyhow::bail!("missing list")
+            };
+            ensure!(entries.len() + part.len() <= MAX_ENTRIES, "file count");
+            entries.extend(part);
+            more = next;
+        }
         let total = validate(&entries)?;
         let stage = Stage::new(base, total)?;
         let mut hash = Hasher::new(MessageDigest::sha256())?;
         self.output(Event::Wire(Op::Ready))?;
         let mut written = 0;
         for entry in &entries {
-            let mut file = File::create_new(stage.0.join(&entry.name)).context(Failure::Write)?;
+            let path = stage.0.join(&entry.name);
+            if entry.dir {
+                fs::create_dir(path).context(Failure::Write)?;
+                continue;
+            }
+            let mut file = File::create_new(path).context(Failure::Write)?;
             let mut left = entry.size;
             while left > 0 {
                 let Op::Data { offset, bytes } = self.next()? else {
@@ -472,13 +718,7 @@ impl Worker {
                 self.output(Event::Wire(Op::Ack(written)))?;
                 self.output(Event::Progress { written, total })?;
             }
-            if entry.mtime > 0
-                && let Some(time) = UNIX_EPOCH.checked_add(Duration::from_secs(entry.mtime))
-            {
-                // A copy keeps its date, but a failure here loses no data.
-                let _ = file.set_modified(time);
-            }
-            file.sync_all().context(Failure::Write)?;
+            date(&file, entry.mtime);
         }
         let Op::Finish(digest) = self.next()? else {
             anyhow::bail!("missing digest")
@@ -487,12 +727,29 @@ impl Worker {
             digest == glib::base64_encode(&hash.finish()?).as_str(),
             "bad digest"
         );
+        // Folders last, deepest first: writing into one changes its date.
+        for entry in entries.iter().rev().filter(|e| e.dir) {
+            if let Ok(folder) = File::open(stage.0.join(&entry.name)) {
+                date(&folder, entry.mtime);
+            }
+        }
+        rustix::fs::syncfs(File::open(&stage.0).context(Failure::Write)?)
+            .context(Failure::Write)?;
         ensure!(!self.rx.is_closed(), "cancelled");
         match into {
             Some(batch) => stage.publish(&entries, &batch),
             None => stage.settle(&entries, base),
         }
         .context(Failure::Write)
+    }
+}
+
+/// A copy keeps its date, but a failure here loses no data.
+fn date(file: &File, mtime: u64) {
+    if mtime > 0
+        && let Some(time) = UNIX_EPOCH.checked_add(Duration::from_secs(mtime))
+    {
+        let _ = file.set_modified(time);
     }
 }
 
@@ -516,20 +773,17 @@ impl Stage {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         renameat_with(CWD, &self.0, CWD, target, RenameFlags::NOREPLACE)?;
         self.0.clear();
-        Ok(entries
-            .iter()
-            .map(|entry| target.join(&entry.name))
-            .collect())
+        Ok(top(entries).map(|entry| target.join(&entry.name)).collect())
     }
 
-    /// Move each file straight into `base`, numbering names already taken.
+    /// Move each one straight into `base`, numbering names already taken.
     fn settle(self, entries: &[Entry], base: &Path) -> Result<Vec<PathBuf>> {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         use rustix::io::Errno;
         let place = |entry: &Entry| -> Result<PathBuf> {
             let from = self.0.join(&entry.name);
             for n in 1..10_000 {
-                let to = base.join(numbered(&entry.name, n));
+                let to = base.join(numbered(&entry.name, n, entry.dir));
                 match renameat_with(CWD, &from, CWD, &to, RenameFlags::NOREPLACE) {
                     Ok(()) => return Ok(to),
                     Err(Errno::EXIST) => (),
@@ -538,16 +792,19 @@ impl Stage {
             }
             anyhow::bail!("too many files of one name")
         };
-        entries.iter().map(place).collect()
+        top(entries).map(place).collect()
     }
 }
 
-/// "report.pdf" becomes "report (2).pdf".
-fn numbered(name: &str, n: u32) -> String {
+/// "report.pdf" becomes "report (2).pdf", a folder "v1.2" becomes "v1.2 (2)".
+fn numbered(name: &str, n: u32, folder: bool) -> String {
     if n == 1 {
         return name.into();
     }
-    let dot = name.rfind('.').filter(|i| *i > 0).unwrap_or(name.len());
+    let dot = name
+        .rfind('.')
+        .filter(|i| *i > 0 && !folder)
+        .unwrap_or(name.len());
     let (stem, ext) = name.split_at(dot);
     let tag = format!(" ({n})");
     let mut end = stem
@@ -582,6 +839,14 @@ mod tests {
             name: name.into(),
             size,
             mtime: 1_700_000_000,
+            dir: false,
+        }
+    }
+
+    fn folder_entry(name: &str) -> Entry {
+        Entry {
+            dir: true,
+            ..entry(name, 0)
         }
     }
 
@@ -639,10 +904,10 @@ mod tests {
             assert!(parse(URIS, input.as_bytes()).is_none());
         }
         assert_eq!(
-            parse(URIS, "file:///x\n".repeat(500).as_bytes())
+            parse(URIS, "file:///x\n".repeat(MAX_ENTRIES + 500).as_bytes())
                 .unwrap()
                 .len(),
-            MAX_FILES + 1
+            MAX_ENTRIES + 1
         );
     }
 
@@ -664,10 +929,34 @@ mod tests {
         assert!(validate(&[]).is_err());
         assert!(validate(&[entry("a", 0), entry("a", 1)]).is_err());
         assert!(validate(&[entry("a", u64::MAX), entry("b", 1)]).is_err());
-        let mut entries: Vec<_> = (0..MAX_FILES)
+        // What a folder holds comes after it, and only a folder holds anything.
+        assert!(validate(&[folder_entry("a"), entry("a/b", 1)]).is_ok());
+        assert!(validate(&[entry("a/b", 1), folder_entry("a")]).is_err());
+        assert!(validate(&[entry("a", 0), entry("a/b", 1)]).is_err());
+        for name in ["a/..", "a//b", "a/./b", "a/"] {
+            assert!(validate(&[folder_entry("a"), entry(name, 1)]).is_err());
+        }
+        assert!(validate(&[folder_entry(&"a/".repeat(MAX_DEPTH))]).is_err());
+        let mut entries: Vec<_> = (0..MAX_ENTRIES)
             .map(|i| entry(&i.to_string(), 1 << 32))
             .collect();
-        assert_eq!(validate(&entries).unwrap(), (MAX_FILES as u64) << 32);
+        assert_eq!(validate(&entries).unwrap(), (MAX_ENTRIES as u64) << 32);
+        // A long list is split into messages that fit a line.
+        let split = parts(entries.clone()).unwrap();
+        assert!(split.len() > 1);
+        assert_eq!(split.iter().map(Vec::len).sum::<usize>(), MAX_ENTRIES);
+        for part in split {
+            let msg = Msg::Files {
+                id: u64::MAX,
+                op: Op::Offer {
+                    entries: part,
+                    drop: false,
+                    more: true,
+                    skipped: u64::MAX,
+                },
+            };
+            assert!(proto::encode(&msg).len() < proto::MAX_LINE);
+        }
         entries.push(entry("extra", 0));
         assert!(validate(&entries).is_err());
         let msg = Msg::Files {
@@ -691,7 +980,7 @@ mod tests {
         }
         let entries = vec![entry("empty", 0), entry("x", 3)];
         let batch = base.join(format!("tonari-{}", glib::uuid_string_random()));
-        Worker { rx, tx }.receive(entries, base, Some(batch))
+        Worker { rx, tx }.receive(entries, false, base, Some(batch))
     }
 
     #[test]
@@ -700,7 +989,11 @@ mod tests {
         let drop = |entries: &[Entry]| {
             let stage = Stage::new(&dir.0, 0).unwrap();
             for entry in entries {
-                File::create_new(stage.0.join(&entry.name)).unwrap();
+                if entry.dir {
+                    fs::create_dir(stage.0.join(&entry.name)).unwrap();
+                } else {
+                    File::create_new(stage.0.join(&entry.name)).unwrap();
+                }
             }
             stage.settle(entries, &dir.0).unwrap()
         };
@@ -711,8 +1004,142 @@ mod tests {
         assert_eq!(again[1], dir.0.join(".env (2)"));
         // No staging directory is left behind.
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 4);
+        // A folder keeps its dots, and its contents move with it.
+        let folders = [folder_entry("v1.2"), entry("v1.2/a.txt", 0)];
+        assert_eq!(drop(&folders), [dir.0.join("v1.2")]);
+        assert_eq!(drop(&folders), [dir.0.join("v1.2 (2)")]);
+        assert!(dir.0.join("v1.2 (2)/a.txt").is_file());
         let long = "あ".repeat(85);
-        assert!(numbered(&long, 2).len() <= 255 && numbered(&long, 2).ends_with(" (2)"));
+        assert!(
+            numbered(&long, 2, false).len() <= 255 && numbered(&long, 2, false).ends_with(" (2)")
+        );
+    }
+
+    /// Run a sender and a receiver against each other.
+    fn exchange(paths: Vec<PathBuf>, base: &Path) -> Result<(Vec<PathBuf>, u64, usize)> {
+        let (to_sender, sender_rx) = async_channel::unbounded();
+        let (to_receiver, receiver_rx) = async_channel::unbounded();
+        let (sender_tx, from_sender) = async_channel::unbounded();
+        let (receiver_tx, from_receiver) = async_channel::unbounded();
+        let worker = Worker {
+            rx: sender_rx,
+            tx: sender_tx,
+        };
+        let sender = std::thread::spawn(move || worker.send(paths, true, true));
+        let Ok(Event::Wire(Op::Offer {
+            entries,
+            more,
+            skipped,
+            ..
+        })) = from_sender.recv_blocking()
+        else {
+            return Err(sender.join().unwrap().err().unwrap());
+        };
+        let base = base.to_path_buf();
+        let worker = Worker {
+            rx: receiver_rx,
+            tx: receiver_tx,
+        };
+        let receiver = std::thread::spawn(move || worker.receive(entries, more, &base, None));
+        let mut lists = 1;
+        while !receiver.is_finished() || !from_receiver.is_empty() || !from_sender.is_empty() {
+            while let Ok(event) = from_receiver.try_recv() {
+                if let Event::Wire(op) = event {
+                    to_sender.send_blocking(op).unwrap();
+                }
+            }
+            while let Ok(event) = from_sender.try_recv() {
+                if let Event::Wire(op) = event {
+                    lists += usize::from(matches!(op, Op::Offer { .. }));
+                    to_receiver.send_blocking(op).unwrap();
+                }
+            }
+            std::thread::yield_now();
+        }
+        let received = receiver.join().unwrap()?;
+        to_sender
+            .send_blocking(Op::Done {
+                folder: "tonari".into(),
+                selected: false,
+                saved: String::new(),
+            })
+            .unwrap();
+        sender.join().unwrap()?;
+        Ok((received, skipped, lists))
+    }
+
+    #[test]
+    fn folders_arrive_whole_and_links_stay_behind() {
+        let dir = temp();
+        let from = dir.0.join("from");
+        let photos = from.join("写真");
+        fs::create_dir_all(photos.join("2026/空")).unwrap();
+        fs::write(photos.join("2026/a.txt"), b"abc").unwrap();
+        fs::write(photos.join("メモ"), vec![7; BLOCK + 5]).unwrap();
+        fs::write(from.join("外"), b"secret").unwrap();
+        std::os::unix::fs::symlink(from.join("外"), photos.join("link")).unwrap();
+        std::os::unix::fs::symlink(&from, photos.join("2026/loop")).unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::open(photos.join("2026"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        // Enough long names to need more than one list message.
+        let many = from.join("many");
+        fs::create_dir(&many).unwrap();
+        for i in 0..700 {
+            File::create(many.join(format!("{i:0>120}"))).unwrap();
+        }
+        let base = dir.0.join("to");
+        let (received, skipped, lists) =
+            exchange(vec![photos.clone(), many.clone()], &base).unwrap();
+        assert_eq!(received, [base.join("写真"), base.join("many")]);
+        assert_eq!(skipped, 2);
+        assert!(lists > 1);
+        assert_eq!(fs::read(base.join("写真/2026/a.txt")).unwrap(), b"abc");
+        assert_eq!(fs::read(base.join("写真/メモ")).unwrap().len(), BLOCK + 5);
+        assert!(base.join("写真/2026/空").is_dir());
+        assert!(!base.join("写真/link").exists() && !base.join("写真/2026/loop").exists());
+        assert_eq!(
+            base.join("写真/2026")
+                .metadata()
+                .unwrap()
+                .modified()
+                .unwrap(),
+            old
+        );
+        assert_eq!(fs::read_dir(base.join("many")).unwrap().count(), 700);
+        // A selected link is left out, alone it is refused, and older peers
+        // take no folders.
+        assert!(scan(&[photos.join("link")], true).is_err());
+        let (found, skipped) = scan(&[photos.join("link"), photos.join("メモ")], true).unwrap();
+        assert_eq!((found.len(), skipped), (1, 1));
+        let Ok(Op::Listed { name, items, .. }) =
+            list(&[photos.join("link"), photos.join("メモ")], false)
+        else {
+            panic!("not listed")
+        };
+        assert_eq!((name.as_str(), items), ("メモ", 1));
+        assert!(scan(&[photos], false).is_err());
+    }
+
+    #[test]
+    fn a_failure_names_the_file_at_fault() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("tonari-culprit-{}", std::process::id()));
+        let locked = base.join("写真/鍵つき");
+        fs::create_dir_all(&locked).unwrap();
+        let mode = |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        // Root reads it anyway, and then there is nothing to name.
+        if fs::read_dir(&locked).is_err() {
+            let error = scan(&[base.join("写真")], true).err().unwrap();
+            let culprit = error.downcast_ref::<Culprit>().map(|c| c.0.as_str());
+            assert_eq!(culprit, Some("写真/鍵つき"));
+            assert!(matches!(error.downcast::<Failure>(), Ok(Failure::Source)));
+        }
+        mode(0o700);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -780,7 +1207,7 @@ mod tests {
         assert!(Stage::new(&link, 0).is_err());
         let (_input, rx) = async_channel::unbounded();
         let (tx, _events) = async_channel::unbounded();
-        assert!(Worker { rx, tx }.send(vec![link], true).is_err());
+        assert!(Worker { rx, tx }.send(vec![link], true, true).is_err());
     }
 
     #[test]
@@ -795,7 +1222,7 @@ mod tests {
             .unwrap();
         let (input, rx) = async_channel::bounded(WINDOW);
         let (tx, events) = async_channel::unbounded();
-        let send = std::thread::spawn(move || Worker { rx, tx }.send(vec![path], true));
+        let send = std::thread::spawn(move || Worker { rx, tx }.send(vec![path], true, false));
         assert!(matches!(
             events.recv_blocking(),
             Ok(Event::Wire(Op::Offer { .. }))

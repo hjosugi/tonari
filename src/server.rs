@@ -66,6 +66,13 @@ struct Conn {
     paste_files: Option<u64>,
     /// The last batch pasted from this client, so a repeat is not re-sent.
     uploaded: Option<(u64, Vec<std::path::PathBuf>)>,
+    /// The viewer takes folders, and files only when they are pasted.
+    on_demand: bool,
+    /// What was copied here and listed to the viewer, latest last.
+    offered: Vec<(u64, Vec<std::path::PathBuf>)>,
+    /// The viewer's files now on this clipboard, and pastes waiting for them.
+    announced: Option<u64>,
+    wanted: Vec<(u64, crate::clipboard::Waiting)>,
     session: Option<Session>,
     inputs: u64,
     stream: TcpStream,
@@ -437,6 +444,10 @@ impl Server {
                 transfer: None,
                 paste_files: None,
                 uploaded: None,
+                on_demand: false,
+                offered: Vec::new(),
+                announced: None,
+                wanted: Vec::new(),
                 session: None,
                 inputs: 0,
                 stream,
@@ -1067,6 +1078,7 @@ impl Server {
             input_only: d.mirror || d.vm.as_ref().is_some_and(Monitor::has_targets),
             clipboard: self.opts.clipboard,
             files: self.opts.clipboard && self.opts.files,
+            on_demand: true,
             codec: self.opts.codec.name.to_string(),
             mirror: d.mirror,
             w: d.width,
@@ -1188,6 +1200,7 @@ impl Server {
                 fec,
                 mirror,
                 edge,
+                on_demand,
             } => {
                 let Some(conn) = self.conns.get_mut(&id) else {
                     return;
@@ -1195,6 +1208,7 @@ impl Server {
                 if conn.mode.is_some() {
                     return;
                 }
+                conn.on_demand = on_demand;
                 match proto::validate_hello(v, w, h, hz) {
                     Ok(mode) => {
                         if client_id.is_empty()
@@ -1333,12 +1347,17 @@ impl Server {
             Msg::Files { id: batch, op } => self.files(id, batch, op),
             Msg::ClipboardFocus { active } => self.clipboard_focus(id, active),
             Msg::Clipboard { chunk } => {
-                if let Some(host) = self.conns.get_mut(&id).and_then(|c| c.clipboard.as_mut()) {
+                if let Some(host) = self
+                    .conns
+                    .get_mut(&id)
+                    .filter(|c| c.clipboard_focused)
+                    .and_then(|c| c.clipboard.as_mut())
+                {
                     host.receive(chunk);
                 }
             }
             Msg::InputOnly => {
-                self.clipboard_focus(id, false);
+                self.clipboard_end(id);
                 if let Some(d) = self.display_of(id)
                     && (d.mirror || d.vm.as_ref().is_some_and(Monitor::has_targets))
                 {
@@ -1346,7 +1365,7 @@ impl Server {
                 }
             }
             Msg::Pause => {
-                self.clipboard_focus(id, false);
+                self.clipboard_end(id);
                 if let Some(d) = self.display_of(id) {
                     d.set_activity(Activity::Paused);
                 }
@@ -1402,16 +1421,32 @@ impl Server {
 
     fn screen_shield_changed(&mut self, active: bool) {
         self.shield_active = active;
+        if active {
+            // Nothing copied before the lock can be fetched afterwards.
+            for conn in self.conns.values_mut() {
+                conn.offered.clear();
+                conn.announced = None;
+                conn.wanted.clear();
+            }
+        }
         // Only one connection can hold the clipboard. Dropping Host cancels
         // reads and discards partial transfers. On unlock subscribe anew so
         // the selection present during the lock is never exported.
-        if let Some((&id, conn)) = self.conns.iter_mut().find(|(_, c)| c.clipboard_focused) {
-            if active {
+        if active {
+            for conn in self.conns.values_mut() {
                 conn.paste_files = None;
                 conn.clipboard = None;
-            } else {
-                self.clipboard_focus(id, true);
             }
+        } else if let Some((&id, _)) = self.conns.iter().find(|(_, c)| c.clipboard_focused) {
+            self.clipboard_focus(id, true);
+        }
+    }
+
+    /// The display went away, so its clipboard does too.
+    fn clipboard_end(&mut self, id: u64) {
+        self.clipboard_focus(id, false);
+        if let Some(conn) = self.conns.get_mut(&id) {
+            conn.clipboard = None;
         }
     }
 
@@ -1423,7 +1458,12 @@ impl Server {
             if let Some(conn) = self.conns.get_mut(&id) {
                 conn.clipboard_focused = false;
                 conn.paste_files = None;
-                conn.clipboard = None;
+                if !conn.on_demand {
+                    conn.clipboard = None;
+                } else if let Some(host) = &conn.clipboard {
+                    // Kept, to learn whether something is copied meanwhile.
+                    host.pause();
+                }
             }
             return;
         }
@@ -1440,43 +1480,81 @@ impl Server {
             .conns
             .iter()
             .any(|(&other, c)| other != id && c.clipboard_focused);
+        if !busy {
+            for (_, other) in self.conns.iter_mut().filter(|(other, _)| **other != id) {
+                other.clipboard = None;
+            }
+        }
+        let shield = self.shield_active;
+        let list_files = self.opts.files;
         let Some(conn) = self.conns.get_mut(&id) else {
             return;
         };
-        if !conn.sent_ready || conn.clipboard.is_some() {
+        if !conn.sent_ready || (conn.clipboard_focused && conn.clipboard.is_some()) {
             return;
         }
-        if !busy && self.shield_active {
+        if !busy && shield {
             conn.clipboard_focused = true;
             return;
         }
+        if !busy && let Some(host) = &conn.clipboard {
+            let missed = host.resume();
+            conn.clipboard_focused = true;
+            if missed {
+                conn.send(&Msg::ClipboardOwner {
+                    cleared: false,
+                    away: true,
+                    refused: false,
+                });
+            }
+            return;
+        }
         let weak = self.weak.clone();
+        let on_demand = conn.on_demand;
         if !busy
-            && let Ok(host) = crate::clipboard::Host::enable(&self.bus, &path, move |change| {
-                if let Some(s) = weak.upgrade()
-                    && let Some(c) = s
-                        .borrow_mut()
-                        .conns
-                        .get_mut(&id)
-                        .filter(|c| c.clipboard.is_some())
-                {
-                    use crate::clipboard::{Change, Selection};
-                    match change {
-                        Change::Owner => c.send(&Msg::ClipboardOwner),
-                        Change::Data(Selection::Bytes(content), _) => content.send(|m| c.send(m)),
-                        Change::Data(Selection::Files(paths), request) => {
-                            if let Some(batch) = request {
-                                c.start_files(
-                                    weak.clone(),
-                                    id,
-                                    batch,
-                                    crate::files::Job::Send { paths, drop: false },
-                                );
+            && let Ok(host) = crate::clipboard::Host::enable(
+                &self.bus,
+                &path,
+                on_demand && list_files,
+                move |change| {
+                    if let Some(s) = weak.upgrade()
+                        && let Some(c) = s
+                            .borrow_mut()
+                            .conns
+                            .get_mut(&id)
+                            .filter(|c| c.clipboard.is_some())
+                    {
+                        use crate::clipboard::{Change, Selection};
+                        match change {
+                            Change::Owner { cleared, files } => c.send(&Msg::ClipboardOwner {
+                                cleared,
+                                away: false,
+                                refused: files && on_demand && !list_files,
+                            }),
+                            Change::Data(Selection::Bytes(content), ..) => {
+                                content.send(|m| c.send(m))
                             }
+                            Change::Data(Selection::Files(paths), Some(batch), cut)
+                                if on_demand =>
+                            {
+                                c.list_files(batch, paths, cut)
+                            }
+                            Change::Data(Selection::Files(paths), Some(batch), _) => c.start_files(
+                                weak.clone(),
+                                id,
+                                batch,
+                                crate::files::Job::Send {
+                                    paths,
+                                    drop: false,
+                                    tree: false,
+                                },
+                            ),
+                            Change::Data(..) => (),
+                            Change::Wanted(waiting) => c.wanted(waiting),
                         }
                     }
-                }
-            })
+                },
+            )
         {
             conn.clipboard_focused = true;
             conn.clipboard = Some(host);

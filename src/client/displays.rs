@@ -147,9 +147,19 @@ impl Client {
     pub(super) fn close_extras(this: &Shared) {
         let children = std::mem::take(&mut this.borrow_mut().children);
         for child in children {
-            let window = child.borrow().window.clone();
-            window.close();
+            Self::close_extra(&child);
         }
+    }
+
+    /// Close a window that no longer belongs to the list. It must not stay to
+    /// ask about its transfers: nothing would be left to serve it.
+    fn close_extra(child: &Shared) {
+        let window = {
+            let mut c = child.borrow_mut();
+            c.files.leave = true;
+            c.window.clone()
+        };
+        window.close();
     }
 
     pub(super) fn sync_extras(this: &Shared) {
@@ -234,8 +244,7 @@ impl Client {
         }
         this.borrow_mut().children = next;
         for child in children {
-            let window = child.borrow().window.clone();
-            window.close();
+            Self::close_extra(&child);
         }
     }
 

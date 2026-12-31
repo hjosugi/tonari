@@ -469,9 +469,9 @@ pub(super) fn show(this: &Shared) {
         if connected && !c.clipboard {
             "接続先で共有が無効です。接続先の tonari を更新し、[server] の clipboard を true にしてください。"
         } else if connected && c.files.enabled {
-            "テキスト、画像、ファイルを Ctrl+C と Ctrl+V で渡せます。映像にドロップしたファイルは接続先のダウンロード/tonari に保存します。"
+            "オンの間は、手元と接続先のどちらでコピーしても、もう一方で貼り付けられます。ファイルは貼った時に送ります。接続先でコピーした物はタイトルバーの名前を手元のフォルダーへドラッグでき、映像にドロップしたファイルは接続先のダウンロード/tonari に保存します。"
         } else {
-            "テキストと画像を Ctrl+C と Ctrl+V で渡せます。ファイルも渡すには、接続先の ~/.config/tonari/config の [server] に files = true を足して tonari を再起動します。"
+            "オンの間は、手元と接続先のどちらでコピーしても、もう一方で貼り付けられます（テキストと画像）。ファイルも渡すには、接続先の ~/.config/tonari/config の [server] に clipboard = true と files = true を入れて、systemctl --user restart tonari.service を実行します。"
         },
         "tonari-hint",
     );

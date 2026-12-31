@@ -434,44 +434,62 @@ both ends with `--clipboard`.
 
 ### Sharing files
 
-Use 0.9.0 or later on both ends. Only if **all paired clients** may transfer
+Use 0.10.0 or later on both ends. Only if **all paired clients** may transfer
 files, set both `clipboard = true` and `files = true` in the host's
 `[server]` section and restart the user service, or run
-`tonari serve --clipboard --files`. Enable clipboard sharing in the viewer.
-View-only mode disables transfers.
+`tonari serve --clipboard --files`. `tonari doctor` on the host says whether
+its config file allows transfers. If a host does not allow them, the
+viewer says so once when you copy files there. Enable clipboard sharing in the
+viewer. View-only mode and turning sharing off stop transfers, and the name in
+the title bar goes away.
 
-- **To the host**, copy files locally, click the destination in GNOME Files
-  inside the viewer and press Ctrl+V. The files are pasted once received.
-  Use Ctrl+V: the host's right-click Paste does not fetch local files. If you
-  press a key or button, or switch windows, during the transfer, the paste
-  waits. Press Ctrl+V again and it pastes without sending a second time.
-- **From the host**, select files inside the viewer and press Ctrl+C, or pick
-  Copy in the right-click menu. The local clipboard names these files at once,
-  so nothing copied earlier is pasted while they are on their way (a paste
-  fails until they arrive). Once received, paste locally or drag the file name from the receipt. Use コピー
-  on the receipt to copy the files again if the clipboard changed.
+Copy on one computer and paste on the other. Files and folders cross **when
+something pastes them, as they are at that moment**; copying alone sends
+nothing.
+
+- **To the host**, copy locally, then press Ctrl+V in GNOME Files inside the
+  viewer or choose Paste from its right-click menu. The application on the host
+  waits until the files arrive and then pastes them. You can work on something
+  else meanwhile.
+- **From the host**, copy or cut inside the viewer the way you normally do
+  (Ctrl+C, Ctrl+X or the right-click menu), then paste locally. The title bar
+  names what was copied, and you can drag that name into a local folder. In
+  fullscreen there is no title bar, but pasting locally works the same. A cut
+  becomes a copy: the originals stay on the host. Paste before you disconnect;
+  closing tonari before anything was pasted shows a notification.
 - **Between two hosts**, tile `tonari connect A --mirror --windowed` and
   `tonari connect B --mirror --windowed` (Ctrl+Alt+Shift+X leaves fullscreen).
-  Copy on A, wait for the local receipt, then press Ctrl+V on B, or drag from
-  the receipt onto B's video.
+  Copy on A and paste on B, or drag the name in A's title bar onto B's video.
 - **Dragging** local files onto the video saves them under the host's
-  Downloads/tonari, wherever you let go, numbering names already taken.
-  Dragging out of the host's screen is not supported: letting go outside the
-  video acts as letting go at the edge of the host's screen.
+  Downloads/tonari, wherever you let go, numbering names already taken. Drops
+  made during a transfer are sent one after another.
+  A drag inside the host's screen cannot carry anything out. Letting go outside
+  the viewer window calls it off, and nothing moves on the host (this also
+  cancels a text selection or window move pulled past the window). Letting go
+  inside the window but off the video acts at the edge of the host's screen.
 
-After a copy or cut on the host, Ctrl+V pastes the host's own content. Copy
-something locally and Ctrl+V sends the local content again. Files received for
-pasting are kept in `~/.cache/tonari/clipboard` on the receiving computer and
-removed at the next transfer once a day old (a batch you saved edits into is
-kept); the originals stay on the sender.
-Files saved by dragging are never removed. Select up to 128 regular files with
-distinct names. Folders and symlinks are excluded (compress a folder first).
-A local cut becomes a copy on the host. Files cut on the host (Ctrl+X or Cut
-in the menu) are not brought over. With several hosts
-open, `tonari toggle` acts on the window used last. Files stream over TLS and appear as a batch after size and
-SHA-256 verification, keeping their modification time. Allow 64 MiB of free
-space beyond the batch size. After cancellation or disconnect, start the
-transfer again.
+The last copy wins. What reaches you from the host is what you copy while using
+the viewer; something copied there while you are in another window stays there
+for pasting on the host. After you copy something on the host, copying the very
+same local files again cannot be told apart, so Ctrl+V pastes the host's; the
+button that appears then pastes the local ones.
+
+A transfer that takes a while shows its progress and remaining time. Cancel
+stops the one on screen; what waits behind it still goes. When the window is not
+in front, a desktop notification says so. Closing the window during a transfer
+asks first, and the question goes away if the transfer finishes. Links and
+special files, inside folders or among the selection, are left out, and the count
+is shown. One batch holds up to 20,000 files and folders. Files stream over TLS and appear after size and SHA-256
+verification, keeping their modification time. Allow 64 MiB of free space beyond
+the batch size. After cancellation or disconnect, start the transfer again.
+Files received for pasting are kept in `~/.cache/tonari/clipboard` on the
+receiving computer and removed at the next transfer once a day old (a batch you
+saved edits into is kept). Files saved by dragging are never removed. With
+several hosts open, `tonari toggle` acts on the window used last.
+
+If one end runs 0.9.0, it behaves as 0.9.0 did: files are sent at Ctrl+C or
+Ctrl+V, folders are not taken, a batch holds 128 files, and the host's
+right-click Paste does not fetch local files.
 
 ### Options and config
 

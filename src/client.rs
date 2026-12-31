@@ -171,6 +171,8 @@ const CSS: &str = "
 window.tonari { background-color: #000000; }
 .tonari-bar { min-height: 32px; padding: 0 4px; }
 .tonari-bar > windowhandle > box { border-spacing: 4px; }
+.tonari-chip { padding: 4px 10px; border-radius: 6px;
+  background: alpha(currentColor, 0.08); }
 .tonari-bar button, button.tonari-control {
   padding: 2px;
   min-height: 24px;
@@ -194,6 +196,12 @@ button.tonari-control image { -gtk-icon-size: 16px; }
   padding: 4px 8px;
 }
 ";
+
+struct Click {
+    task: glib::JoinHandle<()>,
+    /// The button came up again before the press was sent.
+    released: bool,
+}
 
 struct Paste {
     task: glib::JoinHandle<()>,
@@ -236,8 +244,25 @@ struct Client {
     files: files::Panel,
     newer: clipboard::Newer,
     paste: Option<Paste>,
+    /// A right press waiting until the host's menu can paste the local files.
+    click: Option<Click>,
+    /// What the local clipboard got from the host, to take back once the host
+    /// has copied something else.
+    mirrored: Option<gdk::ContentProvider>,
+    /// What the local clipboard held when this window last gained the
+    /// keyboard, and the time before that.
+    focused: Option<clipboard::Stamp>,
+    before_away: Option<clipboard::Stamp>,
+    /// Where the left button went down, and whether the drag since has left
+    /// this window.
+    drag_origin: (f64, f64),
+    pulled: bool,
     grab_requested: bool,
     video_focus: bool,
+    /// This connection has heard that the host does not hand files over.
+    told_refused: bool,
+    /// Ctrl+V with local files while sharing is off was explained once.
+    told_off: bool,
     edge_task: Option<glib::JoinHandle<()>>,
     on_peer: bool,
     edge_ready: bool,
@@ -567,10 +592,18 @@ impl Client {
                 sharing: false,
                 incoming: clipboard::Incoming::default(),
                 paste: None,
-                files: files::Panel::new(&overlay, &opts.host),
+                click: None,
+                mirrored: None,
+                focused: None,
+                before_away: None,
+                drag_origin: (-1., -1.),
+                pulled: false,
+                files: files::Panel::new(&overlay, &header, &opts.host),
                 newer: clipboard::Newer::default(),
                 grab_requested: false,
                 video_focus: false,
+                told_refused: false,
+                told_off: false,
                 edge_task: None,
                 on_peer: false,
                 edge_ready: false,
@@ -600,7 +633,7 @@ impl Client {
             if let Some(c) = weak.upgrade() {
                 let mut c = c.borrow_mut();
                 if !c.over_panel() {
-                    c.leave_video();
+                    c.pointer_left();
                 }
             }
         });
@@ -702,8 +735,12 @@ impl Client {
         });
         {
             let weak = Rc::downgrade(&client);
-            window.connect_close_request(move |_| {
+            window.connect_close_request(move |window| {
                 if let Some(c) = weak.upgrade() {
+                    if Client::ask_before_leaving(&c, window) {
+                        return glib::Propagation::Stop;
+                    }
+                    c.borrow().tell_unfetched();
                     Client::quit(&c);
                     if let Some(parent) = c.borrow().parent.as_ref().and_then(Weak::upgrade) {
                         let mut owner = parent.borrow_mut();
@@ -841,6 +878,7 @@ impl Client {
                 mirror,
                 clipboard,
                 files,
+                on_demand,
                 cursor,
                 codec,
                 width,
@@ -922,7 +960,10 @@ impl Client {
                 c.pointer = (-1., -1.);
                 c.clipboard = clipboard;
                 c.files.enabled = files;
-                c.files.forget_uploads();
+                c.files.on_demand = on_demand;
+                c.files.forget_session();
+                c.told_refused = false;
+                c.told_off = false;
                 c.newer.clear();
                 c.supports_input_only = input_only;
                 c.layout = mirror.then_some(edge::Target {
@@ -987,10 +1028,30 @@ impl Client {
                 {
                     let stamp = data.stamp();
                     data.publish(&c.window.clipboard());
+                    c.mirrored = c.window.clipboard().content();
                     c.newer.mirrored(stamp);
                 }
             }
-            LinkEvent::ClipboardOwner => Client::host_copied(this),
+            LinkEvent::ClipboardOwner { away: true, .. } => Client::host_copied_away(this),
+            LinkEvent::ClipboardOwner {
+                cleared, refused, ..
+            } => {
+                {
+                    let mut c = this.borrow_mut();
+                    // A 0.9.0 host leaves what it gave this clipboard alone.
+                    if !cleared && c.files.on_demand {
+                        c.drop_mirrored();
+                    }
+                    if refused && !std::mem::replace(&mut c.told_refused, true) {
+                        let peer = &c.opts.host;
+                        let note = format!(
+                            "{peer} でコピーしたファイルは手元に届きません\n{peer} の ~/.config/tonari/config の [server] に\nclipboard = true と files = true を入れて、\nsystemctl --user restart tonari.service を実行してください"
+                        );
+                        c.notice(&note);
+                    }
+                }
+                Client::host_copied(this)
+            }
             LinkEvent::ClipboardUnavailable => {
                 let mut c = this.borrow_mut();
                 c.clipboard = false;
@@ -1007,6 +1068,7 @@ impl Client {
                     c.layout = None;
                     c.sync_edge();
                     c.focus_changed();
+                    c.files.forget_session();
                     c.picture.set_paintable(None::<&gdk::Paintable>);
                     // The server lost everything we held down along with us.
                     c.keys.release_all();
@@ -1015,6 +1077,107 @@ impl Client {
                 Client::schedule_retry(this, &reason);
             }
         }
+    }
+
+    /// Something else was copied on the host. What it gave this clipboard
+    /// before must not be what a paste here finds.
+    fn drop_mirrored(&mut self) {
+        let clipboard = self.window.clipboard();
+        if let Some(ours) = self.mirrored.take()
+            && clipboard.content() == Some(ours)
+        {
+            let _ = clipboard.set_content(gdk::ContentProvider::NONE);
+        }
+    }
+
+    /// The host copied something while this window was not looking, so there
+    /// is no telling whether it or a local copy made meanwhile came first. The
+    /// local one wins if there is one: its maker is the one at this keyboard.
+    fn host_copied_away(this: &Shared) {
+        let (clipboard, before, mirrored) = {
+            let c = this.borrow();
+            let clipboard = c.window.clipboard();
+            let mirrored = c.mirrored.is_some() && clipboard.content() == c.mirrored;
+            (clipboard, c.before_away.clone(), mirrored)
+        };
+        if mirrored {
+            this.borrow_mut().drop_mirrored();
+        }
+        let weak = this.borrow().weak.clone();
+        glib::spawn_future_local(async move {
+            let (_, stamp) = clipboard::local(clipboard).await;
+            let Some(c) = weak.upgrade() else { return };
+            let mut c = c.borrow_mut();
+            if mirrored || before.is_some_and(|before| before.same_choice(&stamp)) {
+                let generation = c.newer.host_copied();
+                c.newer.seen(generation, stamp);
+                // The same files may have been copied again here meanwhile.
+                c.newer.away = true;
+            }
+        });
+    }
+
+    /// Ask before closing a window that still has files on their way.
+    fn ask_before_leaving(this: &Shared, window: &gtk4::ApplicationWindow) -> bool {
+        let (busy, children, waiting) = {
+            let c = this.borrow();
+            if c.files.leave {
+                return false;
+            }
+            let children = c.children.clone();
+            let busy = c
+                .files
+                .unfinished()
+                .or_else(|| children.iter().find_map(|c| c.borrow().files.unfinished()));
+            let waiting = c.files.queued()
+                + children
+                    .iter()
+                    .map(|c| c.borrow().files.queued())
+                    .sum::<usize>();
+            (busy, children, waiting)
+        };
+        let Some(busy) = busy else {
+            return false;
+        };
+        let dialog = gtk4::AlertDialog::builder()
+            .modal(true)
+            .message(busy)
+            .detail(match waiting {
+                0 => "閉じると中止します".into(),
+                n => format!("閉じると中止します。待っている{n}回分も送りません"),
+            })
+            .buttons(["続ける", "中止して閉じる"])
+            .cancel_button(0)
+            .default_button(0)
+            .build();
+        let this = this.clone();
+        let closing = window.clone();
+        // Once nothing is on its way, there is nothing left to ask.
+        let asked = gio::Cancellable::new();
+        let (watched, open) = (asked.clone(), Rc::downgrade(&this));
+        let others: Vec<_> = children.iter().map(Rc::downgrade).collect();
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            let busy = others
+                .iter()
+                .chain([&open])
+                .filter_map(Weak::upgrade)
+                .any(|c| c.borrow().files.unfinished().is_some());
+            if watched.is_cancelled() || !busy {
+                watched.cancel();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+        dialog.choose(Some(window), Some(&asked.clone()), move |answer| {
+            asked.cancel();
+            if answer == Ok(1) {
+                for c in children.iter().chain([&this]) {
+                    c.borrow_mut().files.leave = true;
+                }
+                closing.close();
+            }
+        });
+        true
     }
 
     /// Note which local copy the host's new one supersedes.
@@ -1056,7 +1219,9 @@ impl Client {
         self.set_status(Some(text));
         let weak = self.weak.clone();
         let text = text.to_string();
-        glib::timeout_add_local_once(Duration::from_secs(4), move || {
+        // Instructions take longer to read than a remark.
+        let wait = if text.chars().count() > 60 { 15 } else { 4 };
+        glib::timeout_add_local_once(Duration::from_secs(wait), move || {
             if let Some(c) = weak.upgrade()
                 && c.borrow().status.text() == text
             {
@@ -1068,6 +1233,12 @@ impl Client {
     fn release_remote(&mut self) {
         self.alt.released();
         self.files.cancel_paste();
+        if let Some(click) = self.click.take() {
+            click.task.abort();
+        }
+        if std::mem::take(&mut self.pulled) {
+            self.set_status(None);
+        }
         if let Some(paste) = self.paste.take() {
             paste.task.abort();
             self.keys = paste.held;
@@ -1100,9 +1271,48 @@ impl Client {
     fn hint_drag_out(&self) {
         if self.files.enabled && self.sharing && self.buttons.contains(272) {
             self.notice(
-                "ドラッグでは手元へ持ち出せません。ここで離すと接続先の画面の端に落ちます。手元へは Ctrl+C で渡します",
+                "ドラッグでは持ち出せません。ここで離すと接続先の画面の端に落ちます\nPC の間で渡すには Ctrl+C して、渡す先で貼り付けるか\nタイトルバーに出る名前をドラッグします",
             );
         }
+    }
+
+    /// Whether the pointer is beyond this window, over something local.
+    fn outside_window(&self, event: &gdk::Event) -> bool {
+        let Some((x, y)) = event.position() else {
+            return false;
+        };
+        let (tx, ty) = self.window.surface_transform();
+        let (x, y) = (x - tx, y - ty);
+        x < 0.
+            || y < 0.
+            || x >= f64::from(self.window.width())
+            || y >= f64::from(self.window.height())
+    }
+
+    /// A drag pulled out of the window is called off: the host's pointer goes
+    /// back to where it was pressed, so releasing there moves nothing.
+    fn call_off_drag(&mut self) {
+        if !std::mem::replace(&mut self.pulled, true) {
+            self.set_status(Some(if self.files.enabled {
+                "ここで離すと取り消します\nPC の間で渡すには Ctrl+C して、渡す先で貼り付けるか\nタイトルバーに出る名前をドラッグします"
+            } else {
+                "ここで離すと取り消します"
+            }));
+        }
+        if self.pointer != self.drag_origin {
+            self.pointer = self.drag_origin;
+            let (x, y) = self.pointer;
+            self.send(&Msg::Motion { x, y });
+        }
+    }
+
+    /// The pointer left the video. A drag keeps its button: where it is let go
+    /// decides what happens to it.
+    fn pointer_left(&mut self) {
+        if self.buttons.contains(272) && self.window.is_active() && !self.on_peer {
+            return;
+        }
+        self.leave_video();
     }
 
     fn leave_video(&mut self) {
@@ -1113,6 +1323,56 @@ impl Client {
         self.pointer = (-1., -1.);
         self.video_focus = false;
         self.focus_changed();
+    }
+
+    /// Files are on the local clipboard, copied by another application.
+    fn has_local_files(&self) -> bool {
+        let clipboard = self.window.clipboard();
+        !clipboard.is_local() && {
+            let types = clipboard.formats();
+            types.contain_mime_type(crate::files::COPY)
+                || types.contain_mime_type(crate::files::URIS)
+        }
+    }
+
+    /// Put the local files behind the host's menu before the click opens it.
+    fn offer_then_click(&mut self) {
+        let weak = self.weak.clone();
+        let clipboard = self.window.clipboard();
+        let task = glib::spawn_future_local(async move {
+            let (data, stamp) = clipboard::local(clipboard).await;
+            let Some(c) = weak.upgrade() else { return };
+            let mut c = c.borrow_mut();
+            let Some(click) = c.click.take() else { return };
+            if !c.sharing || !c.window.is_active() {
+                return;
+            }
+            let newest = !c.newer.keeps_host(&stamp);
+            match data {
+                Some(clipboard::Selection::Files(paths)) if newest && c.blocked().is_none() => {
+                    c.newer.clear();
+                    c.offer_local(paths, stamp);
+                }
+                Some(clipboard::Selection::Files(paths)) if !newest && c.newer.away => {
+                    c.offer_instead(paths, stamp, None);
+                }
+                None if newest && clipboard::is_offer(&stamp) && c.blocked().is_none() => {
+                    c.newer.clear();
+                    c.offer_foreign(stamp);
+                }
+                _ => (),
+            }
+            if c.buttons.press(273) {
+                c.send(&Msg::Button { b: 273, p: true });
+            }
+            if click.released && c.buttons.release(273) {
+                c.send(&Msg::Button { b: 273, p: false });
+            }
+        });
+        self.click = Some(Click {
+            task,
+            released: false,
+        });
     }
 
     /// The host's own menu pastes the host's clipboard, not the files copied
@@ -1190,6 +1450,17 @@ impl Client {
             self.sharing = sharing;
             self.incoming = clipboard::Incoming::default();
             self.send(&Msg::ClipboardFocus { active: sharing });
+            if sharing {
+                self.before_away = self.focused.take();
+                let weak = self.weak.clone();
+                let clipboard = self.window.clipboard();
+                glib::spawn_future_local(async move {
+                    let (_, stamp) = clipboard::local(clipboard).await;
+                    if let Some(c) = weak.upgrade() {
+                        c.borrow_mut().focused = Some(stamp);
+                    }
+                });
+            }
         }
         self.files_focus_changed();
         let grab = active && self.video_focus && self.opts.grab_shortcuts && !self.on_peer;
@@ -1273,14 +1544,15 @@ impl Client {
             let Some(paste) = c.paste.take() else {
                 return;
             };
+            // The host's own files, offered here: it can paste its own.
+            let hosts = c.newer.keeps_host(&stamp) || matches!(stamp, clipboard::Stamp::Offered(_));
             let forward = match data {
                 // Copied or cut on the host since: let it paste its own.
-                _ if c.newer.keeps_host(&stamp) => {
-                    if c.newer.away && matches!(stamp, clipboard::Stamp::Files(_)) {
-                        let host = c.opts.host.clone();
-                        c.notice(&format!(
-                            "{host} でコピーした方を貼り付けます。手元のファイルはドラッグで渡せます"
-                        ));
+                data if hosts => {
+                    if c.newer.away
+                        && let Some(clipboard::Selection::Files(paths)) = data
+                    {
+                        c.offer_instead(paths, stamp, Some(code));
                     }
                     true
                 }
@@ -1297,13 +1569,40 @@ impl Client {
                     c.newer.clear();
                     true
                 }
+                // Sent once the host asks: the key goes through right away.
+                Some(clipboard::Selection::Files(paths)) if c.files.on_demand => {
+                    if let Some(reason) = c.blocked() {
+                        c.notice(&reason);
+                        false
+                    } else {
+                        c.newer.clear();
+                        c.offer_local(paths, stamp);
+                        true
+                    }
+                }
                 Some(clipboard::Selection::Files(paths)) => {
                     // The host is about to hold this copy, not a newer one.
                     c.newer.clear();
                     c.paste_files(paths, stamp, code);
                     false
                 }
-                None => {
+                // Another viewer's files, which it has yet to fetch.
+                None if clipboard::is_offer(&stamp) => {
+                    if let Some(reason) = c.blocked() {
+                        c.notice(&reason);
+                        false
+                    } else if c.files.on_demand {
+                        c.newer.clear();
+                        c.offer_foreign(stamp);
+                        true
+                    } else {
+                        c.notice(
+                            "接続先の tonari を更新すると、そのまま貼れます。今は一度手元のフォルダーへ貼ってください",
+                        );
+                        false
+                    }
+                }
+                Some(clipboard::Selection::Pending) | None => {
                     c.notice(
                         "通常のファイル、または 1 MiB 以下のテキストと PNG をコピーしてください",
                     );
@@ -1393,6 +1692,16 @@ impl Client {
                 {
                     self.request_files();
                 }
+                // Otherwise the host silently pastes something of its own.
+                if pressed
+                    && !self.opts.clipboard
+                    && ctrl
+                    && code == 47
+                    && self.has_local_files()
+                    && !std::mem::replace(&mut self.told_off, true)
+                {
+                    self.notice("共有がオフのため、手元のファイルは渡していません");
+                }
                 if pressed
                     && self.sharing
                     && self.paste.is_none()
@@ -1414,7 +1723,7 @@ impl Client {
                 (Stop, None)
             }
             T::LeaveNotify => {
-                self.leave_video();
+                self.pointer_left();
                 (Proceed, None)
             }
             T::MotionNotify => {
@@ -1430,6 +1739,13 @@ impl Client {
                 }
                 if !self.window.is_active() {
                     return (Proceed, None);
+                }
+                if self.buttons.contains(272) && self.outside_window(event) {
+                    self.call_off_drag();
+                    return (Stop, None);
+                }
+                if std::mem::take(&mut self.pulled) {
+                    self.set_status(None);
                 }
                 if !inside {
                     self.hint_drag_out();
@@ -1460,6 +1776,8 @@ impl Client {
                         return (Proceed, None);
                     }
                     self.files.cancel_paste();
+                    // Out of the way of what the click opens on the host. An
+                    // offer made for this click is shown after this.
                     self.files.dismiss();
                     self.video_focus = true;
                     self.focus_changed();
@@ -1470,12 +1788,44 @@ impl Client {
                     if code == 272 && std::mem::take(&mut self.menu) {
                         self.request_files();
                     }
+                    if code == 272 {
+                        self.drag_origin = (x, y);
+                    }
                     if code == 273 {
                         self.menu = true;
+                        if self.files.on_demand
+                            && self.files.enabled
+                            && self.sharing
+                            && self.click.is_none()
+                            && self.has_local_files()
+                        {
+                            self.offer_then_click();
+                            return (Stop, None);
+                        }
                         self.explain_host_paste();
                     }
                     if self.buttons.press(code) {
                         self.send(&Msg::Button { b: code, p: true });
+                    }
+                    (Stop, None)
+                } else if code == 273
+                    && let Some(click) = &mut self.click
+                {
+                    click.released = true;
+                    (Stop, None)
+                } else if code == 272 && self.buttons.contains(code) {
+                    let outside = !self.stream_point(event).is_some_and(|p| p.2);
+                    if self.outside_window(event) {
+                        self.call_off_drag();
+                    }
+                    self.buttons.release(code);
+                    self.send(&Msg::Button { b: code, p: false });
+                    if std::mem::take(&mut self.pulled) {
+                        self.set_status(None);
+                    }
+                    // The leave was held back for the drag.
+                    if outside {
+                        self.leave_video();
                     }
                     (Stop, None)
                 } else if self.buttons.release(code) {
