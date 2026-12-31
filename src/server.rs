@@ -58,6 +58,7 @@ struct Conn {
     edge: bool,
     repair: bool,
     fec: bool,
+    clipboard_focused: bool,
     clipboard: Option<crate::clipboard::Host>,
     session: Option<Session>,
     inputs: u64,
@@ -266,6 +267,8 @@ pub struct Server {
     next_id: u64,
     dispatching: Option<u64>,
     layout_watch: Option<gio::SignalSubscription>,
+    shield_watch: Option<gio::SignalSubscription>,
+    shield_active: bool,
     weak: Weak<RefCell<Server>>,
 }
 
@@ -304,6 +307,8 @@ impl Server {
                 next_id: 1,
                 dispatching: None,
                 layout_watch: None,
+                shield_watch: None,
+                shield_active: false,
                 weak: weak.clone(),
             })
         });
@@ -330,6 +335,17 @@ impl Server {
         });
         let w = Rc::downgrade(&server);
         let bus = server.borrow().bus.clone();
+        if server.borrow().opts.clipboard {
+            let weak = Rc::downgrade(&server);
+            let (active, watch) = crate::clipboard::watch_screen_shield(&bus, move |active| {
+                if let Some(server) = weak.upgrade() {
+                    server.borrow_mut().screen_shield_changed(active);
+                }
+            });
+            let mut s = server.borrow_mut();
+            s.shield_watch = Some(watch);
+            s.shield_active = active;
+        }
         let name = "org.gnome.Mutter.DisplayConfig";
         server.borrow_mut().layout_watch = Some(bus.subscribe_to_signal(
             Some(name),
@@ -410,6 +426,7 @@ impl Server {
                 edge: false,
                 repair: false,
                 fec: false,
+                clipboard_focused: false,
                 clipboard: None,
                 session: None,
                 inputs: 0,
@@ -862,7 +879,7 @@ impl Server {
                 );
             }
             Err(e) => {
-                log::error!("cannot create the virtual monitor: {e}");
+                log::error!("cannot start the Mutter session: {e}");
                 self.fail_conn(id, &format!("mutter: {e}"));
             }
         }
@@ -1372,12 +1389,27 @@ impl Server {
         }
     }
 
+    fn screen_shield_changed(&mut self, active: bool) {
+        self.shield_active = active;
+        // Only one connection can hold the clipboard. Dropping Host cancels
+        // reads and discards partial transfers. On unlock subscribe anew so
+        // the selection present during the lock is never exported.
+        if let Some((&id, conn)) = self.conns.iter_mut().find(|(_, c)| c.clipboard_focused) {
+            if active {
+                conn.clipboard = None;
+            } else {
+                self.clipboard_focus(id, true);
+            }
+        }
+    }
+
     fn clipboard_focus(&mut self, id: u64, active: bool) {
         if !self.opts.clipboard {
             return;
         }
         if !active {
             if let Some(conn) = self.conns.get_mut(&id) {
+                conn.clipboard_focused = false;
                 conn.clipboard = None;
             }
             return;
@@ -1394,11 +1426,15 @@ impl Server {
         let busy = self
             .conns
             .iter()
-            .any(|(&other, c)| other != id && c.clipboard.is_some());
+            .any(|(&other, c)| other != id && c.clipboard_focused);
         let Some(conn) = self.conns.get_mut(&id) else {
             return;
         };
         if !conn.sent_ready || conn.clipboard.is_some() {
+            return;
+        }
+        if !busy && self.shield_active {
+            conn.clipboard_focused = true;
             return;
         }
         let weak = self.weak.clone();
@@ -1415,8 +1451,10 @@ impl Server {
                 }
             })
         {
+            conn.clipboard_focused = true;
             conn.clipboard = Some(host);
         } else {
+            conn.clipboard_focused = false;
             conn.send(&Msg::ClipboardFocus { active: false });
         }
     }

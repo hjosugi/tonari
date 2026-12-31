@@ -44,8 +44,6 @@ pub enum LinkEvent {
     Layout(Option<proto::Side>, u32, u32, Option<proto::Desktop>),
     Clipboard(crate::clipboard::Chunk),
     ClipboardUnavailable,
-    /// The server reported a problem.
-    ServerError(String),
     /// The link is over; make a new one to retry.
     Closed(String),
 }
@@ -552,7 +550,11 @@ impl Link {
             Msg::Error { msg } => {
                 let msg: String = msg.chars().filter(|c| !c.is_control()).take(512).collect();
                 log::warn!("server: {msg}");
-                events.push(LinkEvent::ServerError(msg));
+                // Both protocol errors and failed session creation are fatal.
+                // Preserve the reason on the retry screen instead of replacing
+                // it with the EOF that immediately follows.
+                self.close(&format!("server: {msg}"));
+                return;
             }
             _ => log::debug!("ignoring unexpected server message"),
         }

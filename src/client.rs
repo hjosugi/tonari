@@ -760,6 +760,11 @@ impl Client {
         if c.quitting || c.retry.is_some() {
             return;
         }
+        let reason = if reason.contains("Session creation inhibited") {
+            "接続先の GNOME が画面共有を停止しています。\nロック中は接続先での解除か、ロック画面の共有許可が必要です。"
+        } else {
+            reason
+        };
         if !c.opts.reconnect {
             c.set_status(Some(&format!(
                 "{} との接続が切れました\n{reason}\n設定から再接続できます",
@@ -937,10 +942,6 @@ impl Client {
                 c.clipboard = false;
                 c.focus_changed();
                 c.notice("接続先のクリップボードを利用できません");
-            }
-            LinkEvent::ServerError(msg) => {
-                this.borrow()
-                    .set_status(Some(&format!("{}: {msg}", this.borrow().opts.host)));
             }
             LinkEvent::Closed(reason) => {
                 {

@@ -467,7 +467,22 @@ under `[client]` or `[server]`:
 | `[server] max_clients` | 4 | maximum concurrent views |
 | `[server] keep_awake` | true | hold a logind sleep inhibitor while a client is ready |
 
-### Sleep
+### Reconnecting after sleep
+
+The viewer retries by default once the host wakes and its network returns.
+If the existing GNOME session allows sharing the lock screen, use
+`tonari connect e14 --mirror`, click the video and enter your usual password.
+The server pauses clipboard sharing while the screen shield is active.
+Unlocking the session also gives anyone at the host access to the desktop.
+
+GNOME normally stops screen sharing on lock. If you see
+`Session creation inhibited`, unlock the host locally. Before opting into
+[Allow Locked Remote Desktop](https://extensions.gnome.org/extension/4338/allow-locked-remote-desktop/),
+consider that it affects other screen sharing applications too. The host must
+already be awake and signed in. tonari cannot wake a suspended PC or start a
+new session at the system login screen.
+
+### Sleep inhibition during a connection
 
 Once the display and UDP route are ready, the server requests a systemd-logind
 sleep inhibitor per paired connection. It stays active during idle periods and

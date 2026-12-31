@@ -329,7 +329,21 @@ tonari connect e14 --extend --size 1280x720 --refresh 60 --cursor local --no-edg
 | `[server] max_clients` | 4 | 同時に接続できる画面数 |
 | `[server] keep_awake` | true | 接続中は logind のスリープ抑止を保持する |
 
-### スリープ
+### スリープ復帰後のロック画面
+
+接続先が復帰してネットワークにつながると、既定では自動で再接続します。
+ログイン済みの GNOME でロック画面の共有が許可されていれば、
+`tonari connect e14 --mirror` で映像をクリックし、通常どおりパスワードを入力します。
+ロック画面の表示中はサーバーがクリップボード共有を停止します。
+解除後に本体の前にいる人も操作できる点に注意してください。
+
+GNOME は通常、ロック中の画面共有を停止します。`Session creation inhibited` と表示されたら、
+接続先でロックを解除してください。ロック中も共有する場合は、
+[Allow Locked Remote Desktop](https://extensions.gnome.org/extension/4338/allow-locked-remote-desktop/)
+などの設定が tonari 以外の画面共有にも及ぶことを確認してください。
+tonari はスリープ中の PC の起動や、OS 起動直後の初回ログインには対応していません。
+
+### 接続中のスリープ抑止
 
 認証後に映像の準備ができると、接続先で systemd-logind にスリープの抑止を要求します。
 無操作や映像の一時停止中も保持し、切断時に接続ごとに解除します。再接続待ちの

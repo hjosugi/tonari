@@ -178,7 +178,6 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
         | LinkEvent::Layout(..)
         | LinkEvent::Clipboard(_)
         | LinkEvent::ClipboardUnavailable => (),
-        LinkEvent::ServerError(msg) => eprintln!("server error: {msg}"),
         LinkEvent::Closed(reason) => {
             let mut s = st.borrow_mut();
             s.link = None;

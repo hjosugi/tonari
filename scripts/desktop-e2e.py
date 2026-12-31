@@ -407,6 +407,63 @@ def inactive_anchor(host, client):
     print("unplugged placement anchor ignored only when unused OK", flush=True)
 
 
+def screen_shield(host, client, args, args_client):
+    # Standalone Mutter has no GNOME Shell. Export only the shield's status
+    # on the disposable host bus, never lock or unlock the real desktop.
+    name = "org.gnome.Shell.ScreenShield"
+    path = "/org/gnome/ScreenSaver"
+    iface = "org.gnome.ScreenSaver"
+    node = Gio.DBusNodeInfo.new_for_xml(f"""
+        <node><interface name="{iface}">
+          <method name="GetActive"><arg type="b" direction="out"/></method>
+        </interface></node>""")
+    queried = False
+
+    def get_active(bus, sender, path, interface, method, params, invocation):
+        nonlocal queried
+        invocation.return_value(GLib.Variant("(b)", (True,)))
+        queried = True
+
+    def change(active):
+        host.bus.emit_signal(None, path, iface, "ActiveChanged", GLib.Variant("(b)", (active,)))
+        host.bus.flush_sync(None)
+        time.sleep(.3)
+
+    host.bus.register_object(path, node.interfaces[0], get_active, None, None)
+    result = host.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "RequestName", GLib.Variant("(su)", (name, 4)),
+        None, 0, 1000, None)
+    assert result.unpack() == (1,)
+    server = launch(args, host.env, "shield-server.log")
+    ctx = GLib.MainContext.default()
+    wait_for(lambda: ctx.iteration(False) and queried)
+    gui = launch(args_client, client.env, "shield-client.log")
+    wait_for(lambda: "display caps:" in (work/"shield-client.log").read_text())
+    for _ in range(2):
+        client.copy(b"viewer private")
+        host.copy(b"desktop private")
+        assert client.paste() == b"viewer private"
+        client.click(640, 360)
+        before = (work/"input.log").read_text().count("key v\n")
+        client.chord(29, 47)
+        assert host.paste() == b"desktop private"
+        wait_for(lambda: (work/"input.log").read_text().count("key v\n") == before + 1)
+        change(False)
+        assert client.paste() == b"viewer private", "published the locked selection"
+        host.copy(b"new selection")
+        assert client.paste() == b"new selection"
+        change(True)
+    client.chord(29, 56, 42, 44)  # lose focus while locked
+    change(False)
+    host.copy(b"still private")
+    assert client.paste() == b"new selection", "re-enabled sharing in view-only mode"
+    client.chord(29, 56, 42, 16)
+    assert gui.wait(timeout=4) == 0
+    server.terminate()
+    server.wait(timeout=6)
+    print("screen shield at startup and during a mirror pauses clipboard, preserves keys")
+
+
 def single_display():
     host, client = Desktop("host"), Desktop("client")
     (work/"host/tonari/config").write_text(f"[server]\nclients = {client.pin}\n")
@@ -531,6 +588,7 @@ def single_display():
     client.chord(29, 56, 42, 16)
     assert gui.wait(timeout=4) == 0
     print("clipboard and retry opt-outs OK")
+    screen_shield(host, client, args, args_client)
 
 
 try:

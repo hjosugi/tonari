@@ -22,6 +22,56 @@ const TEXT: &[&str] = &[
 ];
 const PNG: &[&str] = &["image/png"];
 
+/// GNOME can permit an authenticated mirror of its lock screen. The desktop
+/// clipboard must stay private while the screen shield is active, even when
+/// the viewer had focus before locking or connects after locking.
+pub fn watch_screen_shield(
+    bus: &gio::DBusConnection,
+    changed: impl Fn(bool) + 'static,
+) -> (bool, gio::SignalSubscription) {
+    const SHELL: &str = "org.gnome.Shell.ScreenShield";
+    const PATH: &str = "/org/gnome/ScreenSaver";
+    const INTERFACE: &str = "org.gnome.ScreenSaver";
+    let watch = bus.subscribe_to_signal(
+        Some(SHELL),
+        Some(INTERFACE),
+        Some("ActiveChanged"),
+        Some(PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            if let Some((active,)) = signal.parameters.get::<(bool,)>() {
+                changed(active);
+            }
+        },
+    );
+    let active = match bus.call_sync(
+        Some(SHELL),
+        PATH,
+        INTERFACE,
+        "GetActive",
+        None,
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        1000,
+        gio::Cancellable::NONE,
+    ) {
+        Ok(value) => value.get::<(bool,)>().is_none_or(|(active,)| active),
+        // Standalone Mutter has no GNOME Shell or screen shield.
+        Err(e)
+            if e.matches(gio::DBusError::NameHasNoOwner)
+                || e.matches(gio::DBusError::ServiceUnknown) =>
+        {
+            false
+        }
+        Err(e) => {
+            log::warn!("cannot check the GNOME screen shield, pausing clipboard: {e}");
+            true
+        }
+    };
+    (active, watch)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 enum Format {
     Text,
