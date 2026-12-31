@@ -464,12 +464,14 @@ pub(super) fn show(this: &Shared) {
         "映像の外では手元に戻ります。Alt+Tab や Super の転送には GNOME の許可が必要です。",
         "tonari-hint",
     );
-    let clipboard = check("クリップボードを共有", opts.clipboard);
+    let clipboard = check("クリップボードとファイルを共有", opts.clipboard);
     label(
         if connected && !c.clipboard {
             "接続先で共有が無効です。接続先の tonari を更新し、[server] の clipboard を true にしてください。"
+        } else if connected && c.files.enabled {
+            "テキスト、画像、ファイルを Ctrl+C と Ctrl+V で渡せます。映像にドロップしたファイルは接続先のダウンロード/tonari に保存します。"
         } else {
-            "テキストと PNG を 1 MiB まで共有します。手元からは貼り付け時、接続先からはコピー時に送ります。"
+            "テキストと画像を Ctrl+C と Ctrl+V で渡せます。ファイルも渡すには、接続先の ~/.config/tonari/config の [server] に files = true を足して tonari を再起動します。"
         },
         "tonari-hint",
     );

@@ -177,6 +177,8 @@ pub fn run(opts: ProbeOptions, host_ip: IpAddr, client_id: String) -> anyhow::Re
         LinkEvent::Screens(_)
         | LinkEvent::Layout(..)
         | LinkEvent::Clipboard(_)
+        | LinkEvent::Files(..)
+        | LinkEvent::ClipboardOwner
         | LinkEvent::ClipboardUnavailable => (),
         LinkEvent::Closed(reason) => {
             let mut s = st.borrow_mut();

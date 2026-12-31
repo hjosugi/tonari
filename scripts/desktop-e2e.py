@@ -622,8 +622,263 @@ def single_display():
     screen_shield(host, client, args, args_client)
 
 
+def file_transfers():
+    from urllib.parse import unquote, urlsplit
+
+    host, client = Desktop("host"), Desktop("client")
+    for desktop in (host, client):
+        base = work / desktop.role
+        desktop.env.update(HOME=str(base), XDG_CACHE_HOME=str(base/".cache"))
+        (base/"user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Downloads"\n')
+    (work/"host/tonari/config").write_text(f"[server]\nclients = {client.pin}\nfiles = true\n")
+    (work/"client/tonari/config").write_text(f"[peers]\n127.0.0.1 = {host.pin}\n")
+    args = [binary, "-v", "serve", "--allow-mirror", "--clipboard", "--listen", "127.0.0.1",
+            "--port", port, "--allow", "127.0.0.1"]
+    server = launch(args, host.env, "server.log")
+    wait_for(lambda: "listening on" in (work/"server.log").read_text())
+    launch([binary.parent/"examples/input-logger", work/"input.log"], host.env, "logger.log")
+    wait_for(lambda: (work/"input.log").exists())
+    args_client = [binary, "-v", "connect", "127.0.0.1", "--mirror", "--port", port,
+                   "--clipboard", "--windowed", "--no-grab"]
+    gui = launch(args_client, client.env, "gui.log")
+    wait_for(lambda: "display caps:" in (work/"gui.log").read_text(), timeout=30)
+    client.click(640, 360)
+    mime = "x-special/gnome-copied-files"
+    files = [work/"大きな ファイル#1.bin", work/"empty"]
+    files[0].write_bytes(os.urandom(16 * 1024 * 1024 + 17))
+    files[1].touch()
+    selection = "\n".join(f.as_uri() for f in files)
+    def staged(desktop):
+        return work/desktop.role/".cache/tonari/clipboard"
+
+    def batches(desktop):
+        return len(list(staged(desktop).glob("tonari-*")))
+
+    def verify(desktop):
+        # Clipboard copies are staged in the cache, not in Downloads.
+        dest = staged(desktop)
+        assert not (work/desktop.role/"Downloads/tonari").exists()
+        wait_for(lambda: any(dest.glob("tonari-*")), timeout=40)
+        time.sleep(.5)
+        copied = desktop.paste(mime).decode().splitlines()
+        assert copied[0] == "copy", copied
+        uris = desktop.paste("text/uri-list").decode().splitlines()
+        assert copied[1:] == uris and len(uris) == len(files), uris
+        for source, uri in zip(files, uris):
+            target = Path(unquote(urlsplit(uri).path))
+            assert target.parent.parent == dest and target.name == source.name, target
+            assert target.read_bytes() == source.read_bytes()
+            assert int(target.stat().st_mtime) == int(source.stat().st_mtime)
+        assert not list(dest.glob(".partial-*"))
+    client.copy(("cut\n"+selection).encode(), mime)
+    client.click(640, 360)
+    client.chord(29, 47)
+    verify(host)
+    print("multi-file copy to host OK", flush=True)
+    # A remote clipboard change alone must not start a download.
+    host.copy(selection.encode(), "text/uri-list")
+    assert not batches(client)
+    client.chord(29, 46)
+    host.copy(selection.encode(), "text/uri-list")
+    verify(client)
+    print("multi-file copy to client OK", flush=True)
+
+    def press(x, y, button):
+        client.move(x, y)
+        for state in (True, False):
+            client.call("NotifyPointerButton", "(ib)", (button, state))
+            time.sleep(.08)
+        time.sleep(.2)
+
+    # "Copy" in a menu on the host: the click that picks it asks for the files.
+    before = batches(client)
+    press(640, 300, 273)
+    press(660, 320, 272)
+    host.copy(selection.encode(), "text/uri-list")
+    wait_for(lambda: batches(client) == before + 1, timeout=30)
+    # A cut in the same way is a move within the host.
+    press(640, 300, 273)
+    press(660, 320, 272)
+    host.copy(("cut\n"+selection).encode(), mime)
+    time.sleep(1.5)
+    assert batches(client) == before + 1
+    print("menu copy arrives and menu cut stays on the host OK", flush=True)
+
+    # The clipboard names the files as soon as they are offered, so nothing
+    # copied earlier can be pasted while they are on their way.
+    big = work/"big.bin"
+    with big.open("wb") as output:
+        output.truncate(512 * 1024 * 1024)
+    client.click(640, 360)
+    client.chord(29, 46)
+    host.copy(big.as_uri().encode(), "text/uri-list")
+    wait_for(lambda: any(staged(client).glob(".partial-*")))
+    claimed = Path(unquote(urlsplit(client.paste("text/uri-list").decode().strip()).path))
+    assert claimed.parent.parent == staged(client) and claimed.name == big.name, claimed
+    assert not claimed.exists(), "arrived before the check: use a larger file"
+    wait_for(claimed.exists, timeout=60)
+    assert claimed.stat().st_size == big.stat().st_size
+    assert Path(unquote(urlsplit(client.paste("text/uri-list").decode().strip()).path)) == claimed
+    print("clipboard is claimed before the files arrive OK", flush=True)
+    client.click(640, 360)
+    client.chord(29, 46)
+    host.copy(selection.encode(), "text/uri-list")
+    time.sleep(2)
+    # Keep the first viewer and its received files visible, then launch a
+    # second paired host on another loopback address. Use real Wayland DnD.
+    client.chord(125, 105)
+    other = Desktop("other")
+    other.env.update(HOME=str(work/"other"))
+    (work/"other/user-dirs.dirs").write_text('XDG_DOWNLOAD_DIR="$HOME/Downloads"\n')
+    (work/"other/tonari/config").write_text(f"[server]\nclients = {client.pin}\nfiles = true\n")
+    with (work/"client/tonari/config").open("a") as conf:
+        conf.write(f"127.0.0.2 = {other.pin}\n")
+    other_args = args.copy()
+    other_args[other_args.index("--listen") + 1] = "127.0.0.2"
+    launch(other_args, other.env, "other-server.log")
+    wait_for(lambda: "listening on" in (work/"other-server.log").read_text(), timeout=30)
+    gui2 = launch([a if a != "127.0.0.1" else "127.0.0.2" for a in args_client],
+                  dict(client.env, WAYLAND_DEBUG="client"), "gui2.log")
+    wait_for(lambda: "display caps:" in (work/"gui2.log").read_text(), timeout=30)
+    # Per-host application ids must not leak into the window's app id, or the
+    # desktop entry no longer provides its name and icon.
+    app_ids = [l for l in (work/"gui2.log").read_text().splitlines() if "set_app_id" in l]
+    assert app_ids and app_ids[-1].endswith('set_app_id("io.github.hjosugi.tonari")'), app_ids
+    client.chord(125, 106)
+
+    def drag_to(x):
+        client.move(320, 628)  # the file names on the receipt
+        client.call("NotifyPointerButton", "(ib)", (272, True))
+        for _ in range(25):
+            client.call("NotifyPointerMotionRelative", "(dd)", ((x-320)/25, -10.))
+            time.sleep(.03)
+        client.call("NotifyPointerButton", "(ib)", (272, False))
+        time.sleep(.4)
+
+    drag_to(305)  # must not bounce a selection back to its source
+    assert not (work/"host/Downloads/tonari").exists()
+    drag_to(950)
+    dest = work/"other/Downloads/tonari"
+    wait_for(lambda: all((dest/source.name).exists() for source in files), timeout=40)
+    for source in files:
+        assert (dest/source.name).read_bytes() == source.read_bytes()
+    print("drag from one remote host to another OK", flush=True)
+    # The same names again are numbered, never overwritten.
+    drag_to(950)
+    again_names = ["大きな ファイル#1 (2).bin", "empty (2)"]
+    wait_for(lambda: all((dest/n).exists() for n in again_names), timeout=40)
+    assert sorted(p.name for p in dest.iterdir()) == sorted([f.name for f in files] + again_names)
+    print("dropped files are numbered in one folder OK", flush=True)
+    gui2.terminate()
+    gui2.wait(timeout=6)
+    client.click(320,360)
+    client.chord(29, 56, 42, 44)
+    client.copy(selection.encode(), "text/uri-list")
+    client.click(320, 360)
+    client.chord(29, 47)
+    assert batches(host) == 1
+    assert files[0].name not in (work/"server.log").read_text()+(work/"gui.log").read_text()
+    print("file sharing disabled in view-only OK", flush=True)
+
+    # Kill the sender before commit. The receiver must release the temporary
+    # directory, leave the previous batch alone, and accept a fresh retry.
+    client.chord(29, 56, 42, 44)
+    large = work/"interrupt.bin"
+    with large.open("wb") as output:
+        output.truncate(256 * 1024 * 1024)
+    client.copy(large.as_uri().encode(), "text/uri-list")
+    client.click(320, 360)
+    client.chord(29, 47)
+    saved = staged(host)
+    wait_for(lambda: any(saved.glob(".partial-*")))
+    gui.kill()
+    gui.wait(timeout=5)
+    wait_for(lambda: not any(saved.glob(".partial-*")))
+    assert batches(host) == 1
+    gui = launch(args_client, client.env, "retry.log")
+    wait_for(lambda: "display caps:" in (work/"retry.log").read_text(), timeout=30)
+    client.copy(selection.encode(), "text/uri-list")
+    client.click(640, 360)
+    client.chord(29, 47)
+    wait_for(lambda: batches(host) == 2, timeout=30)
+    newest = max(saved.glob("tonari-*"), key=lambda p: p.stat().st_ctime_ns)
+    assert (newest/files[0].name).read_bytes() == files[0].read_bytes()
+    print("interruption, cleanup and retry without overwrite OK", flush=True)
+    # Cut on the host, then paste there: the host keeps its own clipboard and
+    # nothing older from the client is sent over it.
+    note = work/"host-only.txt"
+    note.write_text("host")
+    cut = f"cut\n{note.as_uri()}".encode()
+    again = work/"again.txt"
+    again.write_text("again")
+    # A window on the host that records the keys it is given.
+    keys = work/"newer-keys.log"
+    recorder = launch([binary.parent/"examples/input-logger", keys], host.env, "newer-window.log")
+    wait_for(lambda: keys.exists() and "ready" in keys.read_text(), timeout=30)
+    client.click(640, 360)
+    before = batches(host)
+    host.copy(cut, mime)
+    client.chord(29, 47)
+    wait_for(lambda: "key v" in keys.read_text())
+    assert host.paste(mime) == cut and batches(host) == before
+    recorder.terminate()
+    recorder.wait(timeout=6)
+    print("a newer host copy is not replaced on paste OK", flush=True)
+    # A newer local copy wins again. Pasting it twice sends it only once,
+    # also after the window lost focus and the host dropped its clipboard.
+    client.copy(again.as_uri().encode(), "text/uri-list")
+    client.click(640, 360)
+    def host_has_again():
+        try:
+            return b"again.txt" in host.paste("text/uri-list")
+        except sp.CalledProcessError:
+            return False
+
+    client.chord(29, 47)
+    wait_for(lambda: batches(host) == before + 1)
+    wait_for(host_has_again)
+    client.chord(29, 47)
+    time.sleep(1)
+    assert batches(host) == before + 1
+    ready = work/"elsewhere.log"
+    elsewhere = launch([binary.parent/"examples/input-logger", ready], client.env, "elsewhere-window.log")
+    wait_for(lambda: ready.exists() and "ready" in ready.read_text(), timeout=30)
+    time.sleep(1)
+    host.copy(b"text", "text/plain;charset=utf-8")
+    assert not host_has_again()
+    elsewhere.terminate()
+    elsewhere.wait(timeout=6)
+    time.sleep(1)
+    client.click(640, 360)
+    client.chord(29, 47)
+    wait_for(host_has_again)
+    assert batches(host) == before + 1
+    print("repeated paste without sending again OK", flush=True)
+    # The panel appears under the resting pointer. That is not leaving the
+    # video: the paste happens and typing still reaches the host.
+    under = work/"under.bin"
+    under.write_bytes(os.urandom(48 * 1024 * 1024))
+    keys = work/"under-keys.log"
+    recorder = launch([binary.parent/"examples/input-logger", keys], host.env, "under-window.log")
+    wait_for(lambda: keys.exists() and "ready" in keys.read_text(), timeout=30)
+    client.copy(under.as_uri().encode(), "text/uri-list")
+    client.click(640, 360)
+    client.click(640, 630)
+    client.chord(29, 47)
+    wait_for(lambda: "key v" in keys.read_text(), timeout=60)
+    client.chord(30)
+    wait_for(lambda: "key a" in keys.read_text())
+    recorder.terminate()
+    recorder.wait(timeout=6)
+    print("a panel under the pointer keeps the keyboard on the host OK", flush=True)
+    gui.terminate()
+    server.terminate()
+
+
 try:
-    if os.getenv("TONARI_EDGE_E2E") == "1":
+    if os.getenv("TONARI_FILES_E2E") == "1":
+        file_transfers()
+    elif os.getenv("TONARI_EDGE_E2E") == "1":
         edge_switching()
     else:
         if os.getenv("TONARI_MULTI_ONLY") != "1":

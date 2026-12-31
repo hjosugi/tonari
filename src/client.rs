@@ -8,6 +8,7 @@ mod displays;
 pub use displays::{Selection, selector};
 mod edge;
 mod edge_geometry;
+mod files;
 mod settings;
 
 use std::cell::RefCell;
@@ -222,6 +223,8 @@ struct Client {
     stream: (u32, u32),
     keys: PressedSet,
     alt: inputmap::WindowAlt,
+    /// The host's context menu may be open: the next click may pick "Copy".
+    menu: bool,
     buttons: PressedSet,
     pointer: (f64, f64),
     hidden: bool,
@@ -230,6 +233,8 @@ struct Client {
     clipboard: bool,
     sharing: bool,
     incoming: clipboard::Incoming,
+    files: files::Panel,
+    newer: clipboard::Newer,
     paste: Option<Paste>,
     grab_requested: bool,
     video_focus: bool,
@@ -288,8 +293,14 @@ pub fn run(
     explicit_mode: bool,
 ) -> anyhow::Result<()> {
     gstreamer::init()?;
+    // Keep commands for this endpoint together, without retargeting another
+    // viewer. Different hosts can then be tiled side by side for file drops.
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let endpoint = format!("{}:{}", opts.host, opts.port);
+    let mut hash = DefaultHasher::new();
+    endpoint.hash(&mut hash);
     let app = gtk4::Application::builder()
-        .application_id(crate::APP_ID)
+        .application_id(format!("{}.Host{:016x}", crate::APP_ID, hash.finish()))
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
     let state: Rc<RefCell<Option<Shared>>> = Rc::new(RefCell::new(None));
@@ -304,6 +315,12 @@ pub fn run(
         });
     }
     app.add_action(&toggle);
+    // When a window of this viewer last had focus, for `tonari toggle`.
+    app.add_action(&gio::SimpleAction::new_stateful(
+        USED,
+        None,
+        &0_i64.to_variant(),
+    ));
 
     // Ctrl+C or SIGTERM: say goodbye so the server drops the monitor at once.
     for sig in [2, 15] {
@@ -340,7 +357,6 @@ pub fn run(
         mode
     };
     let view_only = opts.view_only;
-    let endpoint = format!("{}:{}", opts.host, opts.port);
     let expected = endpoint.clone();
     app.connect_command_line(move |app, cmd| {
         let Some(command) = Invocation::parse(&cmd.arguments(), &expected) else {
@@ -364,7 +380,7 @@ pub fn run(
     }
     anyhow::ensure!(
         app.run_with_args(&args) == glib::ExitCode::SUCCESS,
-        "the open tonari window refused this: see its message, or close it to connect to a different host"
+        "the open tonari window refused this: see its message"
     );
     Ok(())
 }
@@ -542,6 +558,7 @@ impl Client {
                 stream: (w, h),
                 keys: PressedSet::default(),
                 alt: inputmap::WindowAlt::default(),
+                menu: false,
                 buttons: PressedSet::default(),
                 pointer: (-1.0, -1.0),
                 cursor: false,
@@ -550,6 +567,8 @@ impl Client {
                 sharing: false,
                 incoming: clipboard::Incoming::default(),
                 paste: None,
+                files: files::Panel::new(&overlay, &opts.host),
+                newer: clipboard::Newer::default(),
                 grab_requested: false,
                 video_focus: false,
                 edge_task: None,
@@ -570,6 +589,7 @@ impl Client {
             })
         });
 
+        files::Panel::bind(&client, &offload);
         settings::controls(&client, &header, &overlay);
         // GTK synthesizes widget crossings within a surface (including the
         // title bar). A GDK LeaveNotify alone misses these and some blur cases.
@@ -578,7 +598,10 @@ impl Client {
         let weak = Rc::downgrade(&client);
         motion.connect_leave(move |_| {
             if let Some(c) = weak.upgrade() {
-                c.borrow_mut().leave_video();
+                let mut c = c.borrow_mut();
+                if !c.over_panel() {
+                    c.leave_video();
+                }
             }
         });
         offload.add_controller(motion);
@@ -623,7 +646,12 @@ impl Client {
 
         {
             let weak = Rc::downgrade(&client);
-            window.connect_is_active_notify(move |_| {
+            window.connect_is_active_notify(move |w| {
+                if w.is_active()
+                    && let Some(app) = w.application()
+                {
+                    app.change_action_state(USED, &glib::monotonic_time().to_variant());
+                }
                 if let Some(c) = weak.upgrade() {
                     c.borrow_mut().focus_changed();
                 }
@@ -636,7 +664,9 @@ impl Client {
                 // GTK may notify from inside the call that changes the window.
                 glib::idle_add_local_once(move || {
                     if let Some(c) = weak.upgrade() {
-                        c.borrow_mut().sync_edge();
+                        let mut c = c.borrow_mut();
+                        c.sync_edge();
+                        c.files.refresh_receipt();
                     }
                 });
             });
@@ -659,6 +689,17 @@ impl Client {
                 });
             });
         }
+        // The application id is per host, but every window must keep the
+        // installed desktop file's id to get its name and icon. GTK sets its
+        // own while realizing, so replace it once the window is mapped.
+        window.connect_map(|w| {
+            if let Some(toplevel) = w
+                .surface()
+                .and_then(|s| s.downcast::<gdk4_wayland::WaylandToplevel>().ok())
+            {
+                toplevel.set_application_id(crate::APP_ID);
+            }
+        });
         {
             let weak = Rc::downgrade(&client);
             window.connect_close_request(move |_| {
@@ -799,6 +840,7 @@ impl Client {
                 input_only,
                 mirror,
                 clipboard,
+                files,
                 cursor,
                 codec,
                 width,
@@ -879,6 +921,9 @@ impl Client {
                 c.cursor = cursor;
                 c.pointer = (-1., -1.);
                 c.clipboard = clipboard;
+                c.files.enabled = files;
+                c.files.forget_uploads();
+                c.newer.clear();
                 c.supports_input_only = input_only;
                 c.layout = mirror.then_some(edge::Target {
                     desktop: None,
@@ -900,7 +945,10 @@ impl Client {
                     c.notice("接続先が手元だけの表示に未対応のため、両方のカーソルを表示します");
                 }
                 if !c.opts.view_only && c.opts.clipboard && !clipboard {
-                    c.notice("接続先のクリップボード共有が無効です。設定をご確認ください");
+                    let host = c.opts.host.clone();
+                    c.notice(&format!(
+                        "{host} でクリップボードの共有がオフです（tonari の設定の clipboard）"
+                    ));
                 }
                 log::info!("showing {}x{} {}", width, height, codec.name);
                 if c.hidden {
@@ -930,15 +978,19 @@ impl Client {
                     c.sync_edge();
                 }
             }
+            LinkEvent::Files(id, op) => this.borrow_mut().file_message(id, op),
             LinkEvent::Clipboard(chunk) => {
                 let mut c = this.borrow_mut();
                 if c.sharing
                     && c.window.is_active()
                     && let Some(data) = c.incoming.push(chunk)
                 {
+                    let stamp = data.stamp();
                     data.publish(&c.window.clipboard());
+                    c.newer.mirrored(stamp);
                 }
             }
+            LinkEvent::ClipboardOwner => Client::host_copied(this),
             LinkEvent::ClipboardUnavailable => {
                 let mut c = this.borrow_mut();
                 c.clipboard = false;
@@ -963,6 +1015,21 @@ impl Client {
                 Client::schedule_retry(this, &reason);
             }
         }
+    }
+
+    /// Note which local copy the host's new one supersedes.
+    fn host_copied(this: &Shared) {
+        let (generation, clipboard) = {
+            let mut c = this.borrow_mut();
+            (c.newer.host_copied(), c.window.clipboard())
+        };
+        let weak = this.borrow().weak.clone();
+        glib::spawn_future_local(async move {
+            let (_, stamp) = clipboard::local(clipboard).await;
+            if let Some(c) = weak.upgrade() {
+                c.borrow_mut().newer.seen(generation, stamp);
+            }
+        });
     }
 
     fn sync_video(&self) {
@@ -1000,6 +1067,7 @@ impl Client {
 
     fn release_remote(&mut self) {
         self.alt.released();
+        self.files.cancel_paste();
         if let Some(paste) = self.paste.take() {
             paste.task.abort();
             self.keys = paste.held;
@@ -1028,13 +1096,41 @@ impl Client {
         }
     }
 
+    /// A drag inside the host's screen cannot carry anything out of it.
+    fn hint_drag_out(&self) {
+        if self.files.enabled && self.sharing && self.buttons.contains(272) {
+            self.notice("接続先の画面からは持ち出せません。ファイルは Ctrl+C で受け取ります");
+        }
+    }
+
     fn leave_video(&mut self) {
         if self.on_peer {
             return;
         }
+        self.hint_drag_out();
         self.pointer = (-1., -1.);
         self.video_focus = false;
         self.focus_changed();
+    }
+
+    /// The transfer panel can appear under a resting pointer. GTK reports that
+    /// as leaving the video, but the user did not go anywhere.
+    fn over_panel(&self) -> bool {
+        let pointer = WidgetExt::display(&self.window)
+            .default_seat()
+            .and_then(|s| s.pointer());
+        let Some((x, y, _)) = self
+            .window
+            .surface()
+            .zip(pointer)
+            .and_then(|(s, p)| s.device_position(&p))
+        else {
+            return false;
+        };
+        let (tx, ty) = self.window.surface_transform();
+        self.window
+            .pick(x - tx, y - ty, gtk4::PickFlags::DEFAULT)
+            .is_some_and(|w| self.files.owns(&w))
     }
 
     fn set_view_only(&mut self, enabled: bool) {
@@ -1071,6 +1167,7 @@ impl Client {
             self.incoming = clipboard::Incoming::default();
             self.send(&Msg::ClipboardFocus { active: sharing });
         }
+        self.files_focus_changed();
         let grab = active && self.video_focus && self.opts.grab_shortcuts && !self.on_peer;
         if grab == self.grab_requested {
             return;
@@ -1140,7 +1237,7 @@ impl Client {
         let weak = self.weak.clone();
         let clipboard = self.window.clipboard();
         let task = glib::spawn_future_local(async move {
-            let data = clipboard::local(clipboard).await;
+            let (data, stamp) = clipboard::local(clipboard).await;
             let Some(c) = weak.upgrade() else {
                 return;
             };
@@ -1152,13 +1249,45 @@ impl Client {
             let Some(paste) = c.paste.take() else {
                 return;
             };
-            if let Some(content) = &data {
-                content.send(|msg| c.send(msg));
-            } else {
-                c.notice("貼り付けできません。共有できるのは 1 MiB 以下のテキストと PNG です");
-            }
+            let forward = match data {
+                // Copied or cut on the host since: let it paste its own.
+                _ if c.newer.keeps_host(&stamp) => {
+                    if c.newer.away && matches!(stamp, clipboard::Stamp::Files(_)) {
+                        let host = c.opts.host.clone();
+                        c.notice(&format!(
+                            "{host} でコピーした方を貼り付けます。手元のファイルはドラッグで渡せます"
+                        ));
+                    }
+                    true
+                }
+                Some(clipboard::Selection::Files(paths))
+                    if paths
+                        .iter()
+                        .any(|p| p.starts_with(crate::files::staging()) && !p.exists()) =>
+                {
+                    c.notice("ファイルはまだ届いていません。受信が終わってから貼り付けてください");
+                    false
+                }
+                Some(clipboard::Selection::Bytes(content)) => {
+                    content.send(|msg| c.send(msg));
+                    c.newer.clear();
+                    true
+                }
+                Some(clipboard::Selection::Files(paths)) => {
+                    // The host is about to hold this copy, not a newer one.
+                    c.newer.clear();
+                    c.paste_files(paths, stamp, code);
+                    false
+                }
+                None => {
+                    c.notice(
+                        "通常のファイル、または 1 MiB 以下のテキストと PNG をコピーしてください",
+                    );
+                    false
+                }
+            };
             for msg in paste.events {
-                if data.is_some() || !matches!(msg, Msg::Key { k, .. } if k == code) {
+                if forward || !matches!(msg, Msg::Key { k, .. } if k == code) {
                     c.send(&msg);
                 }
             }
@@ -1225,6 +1354,21 @@ impl Client {
                 if !ready || !self.video_focus || !self.window.is_active() {
                     return (Proceed, None);
                 }
+                if pressed {
+                    self.files.cancel_paste();
+                }
+                if pressed
+                    && code == 46
+                    && ctrl
+                    && !shift
+                    && self.paste.is_none()
+                    && !self.keys.contains(code)
+                    && !alt
+                    && !mods
+                        .intersects(gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK)
+                {
+                    self.request_files();
+                }
                 if pressed
                     && self.sharing
                     && self.paste.is_none()
@@ -1263,6 +1407,9 @@ impl Client {
                 if !self.window.is_active() {
                     return (Proceed, None);
                 }
+                if !inside {
+                    self.hint_drag_out();
+                }
                 self.set_cursor_hidden(inside);
                 if (x, y) != self.pointer {
                     self.pointer = (x, y);
@@ -1288,11 +1435,18 @@ impl Client {
                         self.leave_video();
                         return (Proceed, None);
                     }
+                    self.files.cancel_paste();
+                    self.files.dismiss();
                     self.video_focus = true;
                     self.focus_changed();
                     self.set_cursor_hidden(true);
                     self.pointer = (x, y);
                     self.send(&Msg::Motion { x, y });
+                    // Arm the host before the click that may copy from a menu.
+                    if code == 272 && std::mem::take(&mut self.menu) {
+                        self.request_files();
+                    }
+                    self.menu |= code == 273;
                     if self.buttons.press(code) {
                         self.send(&Msg::Button { b: code, p: true });
                     }
@@ -1482,9 +1636,59 @@ impl Client {
     }
 }
 
+const USED: &str = "used";
+
+fn last_used(bus: &gio::DBusConnection, name: &str) -> i64 {
+    let path = format!("/{}", name.replace('.', "/"));
+    bus.call_sync(
+        Some(name),
+        &path,
+        "org.gtk.Actions",
+        "Describe",
+        Some(&(USED,).to_variant()),
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        1000,
+        gio::Cancellable::NONE,
+    )
+    .ok()
+    // ((enabled, parameter type, [state]))
+    .and_then(|reply| {
+        let state = reply.child_value(0).child_value(2);
+        (state.n_children() == 1).then(|| state.child_value(0).as_variant())?
+    })
+    .and_then(|state| state.get())
+    .unwrap_or(0)
+}
+
 /// Ask a running client window to show or hide itself.
 pub fn toggle_running() -> anyhow::Result<()> {
-    let app = gio::Application::new(Some(crate::APP_ID), gio::ApplicationFlags::empty());
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+    let (names,) = bus
+        .call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ListNames",
+            None,
+            None,
+            gio::DBusCallFlags::NONE,
+            3000,
+            gio::Cancellable::NONE,
+        )?
+        .get::<(Vec<String>,)>()
+        .ok_or_else(|| anyhow::anyhow!("cannot list tonari windows"))?;
+    let prefix = format!("{}.Host", crate::APP_ID);
+    let name = names
+        .iter()
+        .filter(|n| {
+            n.as_str() == crate::APP_ID
+                || n.strip_prefix(&prefix)
+                    .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .max_by_key(|n| last_used(&bus, n))
+        .ok_or_else(|| anyhow::anyhow!("no tonari window is running"))?;
+    let app = gio::Application::new(Some(name), gio::ApplicationFlags::empty());
     app.register(gio::Cancellable::NONE)?;
     if !app.is_remote() {
         anyhow::bail!("no tonari window is running");

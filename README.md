@@ -6,6 +6,8 @@ tonari lends the screen, keyboard and mouse of one Linux PC to a GNOME machine
 next to it. The GNOME machine sees an extra monitor, as if a wireless display
 had been plugged in, and the lending PC's keyboard and mouse drive it. You can
 also mirror selected screens of the existing session.
+To move documents between PCs while you work, [copy and paste files](#sharing-files)
+or drag them into another viewer without opening a separate transfer app.
 
 The [Japanese display guide](https://github.com/hjosugi/tonari/tree/main/docs/display-guide)
 compares 18 products, explains video recovery with an interactive latency
@@ -427,9 +429,49 @@ both ends with `--clipboard`.
   server replace the local clipboard. Connecting alone sends no clipboard data.
 - Only the focused session shares UTF-8 text or PNG images up to 1 MiB each.
   Data travels on the TLS control connection and is excluded from logs.
-  File transfers are unsupported.
 - Other apps on the host can also copy sensitive data during a session.
   Turn off sharing before handling secrets or start with `--no-clipboard`.
+
+### Sharing files
+
+Use 0.9.0 or later on both ends. Only if **all paired clients** may transfer
+files, set both `clipboard = true` and `files = true` in the host's
+`[server]` section and restart the user service, or run
+`tonari serve --clipboard --files`. Enable clipboard sharing in the viewer.
+View-only mode disables transfers.
+
+- **To the host**, copy files locally, click the destination in GNOME Files
+  inside the viewer and press Ctrl+V. The files are pasted once received.
+  Use Ctrl+V: the host's right-click Paste does not fetch local files. If you
+  press a key or button, or switch windows, during the transfer, the paste
+  waits. Press Ctrl+V again and it pastes without sending a second time.
+- **From the host**, select files inside the viewer and press Ctrl+C, or pick
+  Copy in the right-click menu. The local clipboard names these files at once,
+  so nothing copied earlier is pasted while they are on their way (a paste
+  fails until they arrive). Once received, paste locally or drag the file name from the receipt. Use コピー
+  on the receipt to copy the files again if the clipboard changed.
+- **Between two hosts**, tile `tonari connect A --mirror --windowed` and
+  `tonari connect B --mirror --windowed` (Ctrl+Alt+Shift+X leaves fullscreen).
+  Copy on A, wait for the local receipt, then press Ctrl+V on B, or drag from
+  the receipt onto B's video.
+- **Dragging** local files onto the video saves them under the host's
+  Downloads/tonari, wherever you let go, numbering names already taken.
+  Dragging out of the host's screen is not supported: letting go outside the
+  video acts as letting go at the edge of the host's screen.
+
+After a copy or cut on the host, Ctrl+V pastes the host's own content. Copy
+something locally and Ctrl+V sends the local content again. Files received for
+pasting are kept in `~/.cache/tonari/clipboard` on the receiving computer and
+removed at the next transfer once a day old (a batch you saved edits into is
+kept); the originals stay on the sender.
+Files saved by dragging are never removed. Select up to 128 regular files with
+distinct names. Folders and symlinks are excluded (compress a folder first).
+A local cut becomes a copy on the host. Files cut on the host (Ctrl+X or Cut
+in the menu) are not brought over. With several hosts
+open, `tonari toggle` acts on the window used last. Files stream over TLS and appear as a batch after size and
+SHA-256 verification, keeping their modification time. Allow 64 MiB of free
+space beyond the batch size. After cancellation or disconnect, start the
+transfer again.
 
 ### Options and config
 
@@ -447,6 +489,7 @@ under `[client]` or `[server]`:
 | `[client] mirror_monitors` | empty | selected mirrors, e.g. `DP-1@0,HDMI-1@1` |
 | `[client] relative_to` | primary | reference display for extension |
 | `[client] position` | auto | new display beside the chosen host monitor (auto, left, right, top, bottom) |
+| `[server] files` | false | allow file transfers with clipboard sharing |
 | `[client] clipboard`, `[server] clipboard` | false, false | both ends must opt in |
 | `[client] view_only` | false | start in view-only mode |
 | `[client] protect_corners` | true | keep screen corners local |
@@ -584,6 +627,7 @@ GStreamer and VA-API.
 cargo test
 cargo test --release packet_cost -- --ignored --nocapture
 cargo build --release --bins --examples
+TONARI_FILES_E2E=1 scripts/desktop-e2e.py  # copy and drag across three isolated desktops
 scripts/desktop-e2e.py  # controls, sharing and selective mirrors, needs PyGObject and wl-clipboard
 TONARI_EDGE_E2E=1 scripts/desktop-e2e.py  # isolated GNOME 51, rearrange both desktops during InputCapture
 TONARI_E2E_SLEEP=1 scripts/e2e.sh

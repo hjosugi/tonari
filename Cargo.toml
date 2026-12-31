@@ -19,6 +19,7 @@ reis = { version = "0.7.1", features = ["async-io"] }
 clap = { version = "4", features = ["derive"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 foreign-types = "0.3"
+gdk4-wayland = "0.11"
 glib-unix = "0.22"
 gio-unix = "0.22"
 gstreamer = "0.25"
@@ -28,7 +29,7 @@ libc = "0.2"
 log = "0.4"
 openssl = "0.10"
 openssl-sys = "0.9"
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }

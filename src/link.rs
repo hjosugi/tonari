@@ -33,6 +33,7 @@ pub enum LinkEvent {
         repair: bool,
         fec: bool,
         clipboard: bool,
+        files: bool,
         cursor: bool,
         codec: String,
         width: u32,
@@ -43,7 +44,10 @@ pub enum LinkEvent {
     Screens(Vec<proto::Screen>),
     Layout(Option<proto::Side>, u32, u32, Option<proto::Desktop>),
     Clipboard(crate::clipboard::Chunk),
+    Files(u64, crate::files::Op),
     ClipboardUnavailable,
+    /// The host's clipboard took a newer copy.
+    ClipboardOwner,
     /// The link is over; make a new one to retry.
     Closed(String),
 }
@@ -455,6 +459,7 @@ impl Link {
                 fec,
                 input_only,
                 clipboard,
+                files,
                 cursor,
                 codec,
                 w,
@@ -496,6 +501,7 @@ impl Link {
                         input_only,
                         mirror,
                         clipboard,
+                        files,
                         cursor,
                         codec,
                         width: w,
@@ -531,6 +537,8 @@ impl Link {
                 }
                 events.push(LinkEvent::Layout(side, width, height, desktop));
             }
+            Msg::Files { id, op } if self.is_ready() => events.push(LinkEvent::Files(id, op)),
+            Msg::ClipboardOwner if self.is_ready() => events.push(LinkEvent::ClipboardOwner),
             Msg::Clipboard { chunk } if self.is_ready() => events.push(LinkEvent::Clipboard(chunk)),
             Msg::ClipboardFocus { active: false } if self.is_ready() => {
                 events.push(LinkEvent::ClipboardUnavailable)

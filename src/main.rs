@@ -8,6 +8,7 @@ mod config;
 mod crypto;
 mod doctor;
 mod fec;
+mod files;
 mod fips;
 mod geometry;
 mod inputmap;
@@ -61,9 +62,12 @@ enum Command {
         /// Let a paired viewer position its new monitor beside an active display
         #[arg(long)]
         allow_position: bool,
-        /// Allow paired clients to exchange text and PNG images
+        /// Allow paired clients to exchange text and PNG images (and files with --files)
         #[arg(long)]
         clipboard: bool,
+        /// Permit file transfers with clipboard sharing (including drops into Downloads/tonari)
+        #[arg(long)]
+        files: bool,
         /// Leave automatic suspend enabled during remote sessions
         #[arg(long)]
         allow_sleep: bool,
@@ -146,7 +150,7 @@ enum Command {
         /// Start in view-only mode (no input, edge switching or clipboard)
         #[arg(long)]
         view_only: bool,
-        /// Share clipboard with a server that permits it
+        /// Share the clipboard, and files if the server permits them
         #[arg(long, conflicts_with = "no_clipboard")]
         clipboard: bool,
         /// Turn off clipboard exchange even if configured
@@ -310,6 +314,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
             allow_displays,
             allow_position,
             clipboard,
+            files,
             allow_sleep,
             listen,
             port,
@@ -368,6 +373,7 @@ fn run(command: Command, require_fips: bool) -> anyhow::Result<()> {
                 allow_position: allow_position
                     || cfg.get_parsed("server", "allow_position")?.unwrap_or(false),
                 mirror: mirror || cfg.get_parsed("server", "mirror")?.unwrap_or(false),
+                files: files || cfg.get_parsed("server", "files")?.unwrap_or(false),
                 clipboard: clipboard || cfg.get_parsed("server", "clipboard")?.unwrap_or(false),
                 audit: audit::Audit::new(cfg.get("server", "audit"))?,
                 tls: crypto::server_context(&cfg)?,

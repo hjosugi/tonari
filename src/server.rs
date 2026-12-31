@@ -6,6 +6,7 @@
 //! a goodbye, the monitor stays for a grace period so a Wi-Fi hiccup does not
 //! shuffle windows around; a reconnect with the same client id takes it back.
 
+mod files;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
@@ -40,6 +41,7 @@ pub struct ServeOptions {
     pub allow_displays: bool,
     pub allow_position: bool,
     pub clipboard: bool,
+    pub files: bool,
     pub audit: Audit,
     pub tls: openssl::ssl::SslContext,
     pub listen: IpAddr,
@@ -60,6 +62,10 @@ struct Conn {
     fec: bool,
     clipboard_focused: bool,
     clipboard: Option<crate::clipboard::Host>,
+    transfer: Option<crate::files::Transfer>,
+    paste_files: Option<u64>,
+    /// The last batch pasted from this client, so a repeat is not re-sent.
+    uploaded: Option<(u64, Vec<std::path::PathBuf>)>,
     session: Option<Session>,
     inputs: u64,
     stream: TcpStream,
@@ -428,6 +434,9 @@ impl Server {
                 fec: false,
                 clipboard_focused: false,
                 clipboard: None,
+                transfer: None,
+                paste_files: None,
+                uploaded: None,
                 session: None,
                 inputs: 0,
                 stream,
@@ -1057,6 +1066,7 @@ impl Server {
             cursor: d.embed_cursor,
             input_only: d.mirror || d.vm.as_ref().is_some_and(Monitor::has_targets),
             clipboard: self.opts.clipboard,
+            files: self.opts.clipboard && self.opts.files,
             codec: self.opts.codec.name.to_string(),
             mirror: d.mirror,
             w: d.width,
@@ -1320,6 +1330,7 @@ impl Server {
                     d.force_keyframe(false);
                 }
             }
+            Msg::Files { id: batch, op } => self.files(id, batch, op),
             Msg::ClipboardFocus { active } => self.clipboard_focus(id, active),
             Msg::Clipboard { chunk } => {
                 if let Some(host) = self.conns.get_mut(&id).and_then(|c| c.clipboard.as_mut()) {
@@ -1396,6 +1407,7 @@ impl Server {
         // the selection present during the lock is never exported.
         if let Some((&id, conn)) = self.conns.iter_mut().find(|(_, c)| c.clipboard_focused) {
             if active {
+                conn.paste_files = None;
                 conn.clipboard = None;
             } else {
                 self.clipboard_focus(id, true);
@@ -1410,6 +1422,7 @@ impl Server {
         if !active {
             if let Some(conn) = self.conns.get_mut(&id) {
                 conn.clipboard_focused = false;
+                conn.paste_files = None;
                 conn.clipboard = None;
             }
             return;
@@ -1439,7 +1452,7 @@ impl Server {
         }
         let weak = self.weak.clone();
         if !busy
-            && let Ok(host) = crate::clipboard::Host::enable(&self.bus, &path, move |data| {
+            && let Ok(host) = crate::clipboard::Host::enable(&self.bus, &path, move |change| {
                 if let Some(s) = weak.upgrade()
                     && let Some(c) = s
                         .borrow_mut()
@@ -1447,7 +1460,21 @@ impl Server {
                         .get_mut(&id)
                         .filter(|c| c.clipboard.is_some())
                 {
-                    data.send(|m| c.send(m));
+                    use crate::clipboard::{Change, Selection};
+                    match change {
+                        Change::Owner => c.send(&Msg::ClipboardOwner),
+                        Change::Data(Selection::Bytes(content), _) => content.send(|m| c.send(m)),
+                        Change::Data(Selection::Files(paths), request) => {
+                            if let Some(batch) = request {
+                                c.start_files(
+                                    weak.clone(),
+                                    id,
+                                    batch,
+                                    crate::files::Job::Send { paths, drop: false },
+                                );
+                            }
+                        }
+                    }
                 }
             })
         {

@@ -229,6 +229,8 @@ pub enum Msg {
         #[serde(default)]
         clipboard: bool,
         #[serde(default)]
+        files: bool,
+        #[serde(default)]
         cursor: bool,
         #[serde(default)]
         input_only: bool,
@@ -253,6 +255,12 @@ pub enum Msg {
     Screens { screens: Vec<Screen> },
     #[serde(rename = "clip-focus")]
     ClipboardFocus { active: bool },
+    /// Server -> client: something on the host was copied or cut. A paste must
+    /// not replace it with the older copy on the client.
+    #[serde(rename = "clip-owner")]
+    ClipboardOwner,
+    #[serde(rename = "files")]
+    Files { id: u64, op: crate::files::Op },
     #[serde(rename = "clip")]
     Clipboard { chunk: crate::clipboard::Chunk },
     #[serde(rename = "pong")]
@@ -519,6 +527,7 @@ mod tests {
                 position: None,
                 monitor: None,
                 clipboard: true,
+                files: true,
                 cursor: true,
                 input_only: true,
                 max_kbps: 10_000,
