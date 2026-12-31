@@ -38,14 +38,26 @@ pub enum Op {
     // Arm just the next selection following a remote Ctrl+C. Never accept a
     // path to open from the wire, even from a paired peer.
     Copy,
-    Offer { entries: Vec<Entry>, drop: bool },
+    Offer {
+        entries: Vec<Entry>,
+        drop: bool,
+    },
     // Put the batch already uploaded under this id back on the clipboard.
     Reuse,
     Ready,
-    Data { offset: u64, bytes: String },
+    Data {
+        offset: u64,
+        bytes: String,
+    },
     Ack(u64),
     Finish(String),
-    Done { folder: String, selected: bool },
+    Done {
+        folder: String,
+        selected: bool,
+        /// What the first file is called where it landed.
+        #[serde(default)]
+        saved: String,
+    },
     Cancel,
     Failed(Failure),
 }
@@ -70,7 +82,7 @@ pub enum Failure {
 impl Failure {
     pub fn message(self) -> &'static str {
         match self {
-            Self::Count => "一度に渡せるのは128件までです。分けてください",
+            Self::Count => "一度に渡せるのは128件までです。分けるか、圧縮して送ってください",
             Self::Type => "フォルダーとリンクは送れません。フォルダーは圧縮してください",
             Self::Source => "読み取れないファイルがあります（権限がない、書き込み中、同じ名前）",
             Self::Space => "保存先の空き容量が足りません",
@@ -89,6 +101,10 @@ pub fn folder(paths: &[PathBuf]) -> String {
         .unwrap()
         .to_string_lossy()
         .into_owned()
+}
+
+pub fn first_name(paths: &[PathBuf]) -> String {
+    paths[0].file_name().unwrap().to_string_lossy().into_owned()
 }
 
 pub fn parse(mime: &str, bytes: &[u8]) -> Option<Vec<PathBuf>> {
@@ -142,9 +158,16 @@ pub enum Job {
 
 pub enum Event {
     Wire(Op),
-    Progress { written: u64, total: u64 },
+    Progress {
+        written: u64,
+        total: u64,
+    },
     Received(Vec<PathBuf>),
-    Sent { folder: String, selected: bool },
+    Sent {
+        folder: String,
+        selected: bool,
+        saved: String,
+    },
     Failed(Failure),
 }
 
@@ -388,7 +411,12 @@ impl Worker {
         self.output(Event::Wire(Op::Finish(
             glib::base64_encode(&hash.finish()?).into(),
         )))?;
-        let Op::Done { folder, selected } = self.next()? else {
+        let Op::Done {
+            folder,
+            selected,
+            saved,
+        } = self.next()?
+        else {
             anyhow::bail!("no confirmation")
         };
         let batch = folder.strip_prefix("tonari-").is_some_and(|s| {
@@ -398,7 +426,15 @@ impl Worker {
             if drop { folder == "tonari" } else { batch },
             "invalid receipt"
         );
-        Ok(Event::Sent { folder, selected })
+        ensure!(
+            saved.len() <= 255 && !saved.contains('/') && !saved.contains(char::is_control),
+            "invalid receipt"
+        );
+        Ok(Event::Sent {
+            folder,
+            selected,
+            saved,
+        })
     }
 
     fn receive(

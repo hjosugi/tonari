@@ -53,6 +53,7 @@ impl Conn {
                             op: Op::Done {
                                 folder: crate::files::folder(&paths),
                                 selected: false,
+                                saved: crate::files::first_name(&paths),
                             },
                         });
                     }
@@ -73,6 +74,7 @@ impl Conn {
     /// Put received files on the host's clipboard, then report it.
     fn publish_files(&self, weak: Weak<RefCell<Server>>, conn: u64, id: u64, paths: Vec<PathBuf>) {
         let folder = crate::files::folder(&paths);
+        let saved = crate::files::first_name(&paths);
         let Some(host) = &self.clipboard else {
             return;
         };
@@ -83,6 +85,7 @@ impl Conn {
                 let op = Op::Done {
                     folder,
                     selected: ok,
+                    saved,
                 };
                 c.send(&Msg::Files { id, op });
             }

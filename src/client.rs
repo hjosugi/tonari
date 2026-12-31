@@ -1099,7 +1099,9 @@ impl Client {
     /// A drag inside the host's screen cannot carry anything out of it.
     fn hint_drag_out(&self) {
         if self.files.enabled && self.sharing && self.buttons.contains(272) {
-            self.notice("接続先の画面からは持ち出せません。ファイルは Ctrl+C で受け取ります");
+            self.notice(
+                "ドラッグでは手元へ持ち出せません。ここで離すと接続先の画面の端に落ちます。手元へは Ctrl+C で渡します",
+            );
         }
     }
 
@@ -1111,6 +1113,28 @@ impl Client {
         self.pointer = (-1., -1.);
         self.video_focus = false;
         self.focus_changed();
+    }
+
+    /// The host's own menu pastes the host's clipboard, not the files copied
+    /// here. Say so as the menu opens.
+    fn explain_host_paste(&self) {
+        let clipboard = self.window.clipboard();
+        if !self.files.enabled || !self.sharing || clipboard.is_local() {
+            return;
+        }
+        let weak = self.weak.clone();
+        glib::spawn_future_local(async move {
+            let (data, stamp) = clipboard::local(clipboard).await;
+            let Some(c) = weak.upgrade() else { return };
+            let c = c.borrow();
+            if matches!(data, Some(clipboard::Selection::Files(_)))
+                && !c.newer.keeps_host(&stamp)
+                && !c.files.holds(&stamp)
+            {
+                c.files
+                    .tip("手元のファイルは、右クリックではなく Ctrl+V で貼り付けます");
+            }
+        });
     }
 
     /// The transfer panel can appear under a resting pointer. GTK reports that
@@ -1446,7 +1470,10 @@ impl Client {
                     if code == 272 && std::mem::take(&mut self.menu) {
                         self.request_files();
                     }
-                    self.menu |= code == 273;
+                    if code == 273 {
+                        self.menu = true;
+                        self.explain_host_paste();
+                    }
                     if self.buttons.press(code) {
                         self.send(&Msg::Button { b: code, p: true });
                     }

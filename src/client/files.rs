@@ -17,6 +17,8 @@ pub(super) struct Panel {
     upload: bool,
     busy: gtk4::Label,
     summary: String,
+    /// The first file of the current transfer, under its full name.
+    first: String,
     /// The batch the local clipboard names, possibly before it has arrived.
     claimed: Option<PathBuf>,
     hint: gtk4::Label,
@@ -68,7 +70,7 @@ impl Panel {
         bar.add_css_class("tonari-status");
         let label = gtk4::Label::new(None);
         label.set_wrap(true);
-        label.set_max_width_chars(42);
+        label.set_max_width_chars(48);
         label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         let hint = gtk4::Label::new(None);
         hint.add_css_class("tonari-status");
@@ -109,6 +111,7 @@ impl Panel {
             upload: false,
             busy,
             summary: String::new(),
+            first: String::new(),
             claimed: None,
             hint,
             paste: None,
@@ -241,7 +244,8 @@ impl Panel {
         // Text mirrored from the host since is ours too, but not these files.
         let ours = clipboard.is_local() && clipboard.formats().contain_mime_type(files::COPY);
         let hint = match (ours, fullscreen) {
-            (true, true) => "Ctrl+V で貼り付けられます",
+            // Keys go to the host until the window is put away.
+            (true, true) => "手元に戻り（Ctrl+Alt+Shift+D）\nCtrl+V で貼り付けます",
             (true, false) => "Ctrl+V で貼り付け、またはここからドラッグ",
             (false, true) => "「コピー」を押すと貼り付けられます",
             (false, false) => "「コピー」を押すか、ここからドラッグ",
@@ -256,6 +260,26 @@ impl Panel {
     /// Whether a widget belongs to the transfer panel.
     pub fn owns(&self, widget: &gtk4::Widget) -> bool {
         widget == self.bar.upcast_ref::<gtk4::Widget>() || widget.is_ancestor(&self.bar)
+    }
+
+    /// A short tip at the top, clear of the host's menu.
+    pub fn tip(&self, text: &str) {
+        self.hint.set_text(text);
+        self.hint.set_visible(true);
+        let hint = self.hint.clone();
+        let text = text.to_string();
+        glib::timeout_add_local_once(Duration::from_secs(5), move || {
+            if hint.text() == text {
+                hint.set_visible(false);
+            }
+        });
+    }
+
+    /// Whether the host already has these files from this viewer.
+    pub fn holds(&self, stamp: &Stamp) -> bool {
+        self.uploaded
+            .as_ref()
+            .is_some_and(|(_, sent, _)| sent == stamp)
     }
 
     pub fn refresh_receipt(&self) {
@@ -387,7 +411,9 @@ impl Client {
         } else if self.receiver.is_none() || self.quitting {
             "接続してからもう一度お試しください".into()
         } else if !self.files.enabled || !self.clipboard {
-            format!("{peer} の ~/.config/tonari/config に files = true が必要です")
+            format!(
+                "{peer} の ~/.config/tonari/config の [server] に clipboard = true と files = true を入れ、tonari を再起動してください"
+            )
         } else if self.files.transfer.is_some() {
             "ファイル転送中です。完了後にもう一度お試しください".into()
         } else {
@@ -510,6 +536,7 @@ impl Client {
                 (entries.first().map(|e| e.name.as_str()), entries.len())
             }
         };
+        self.files.first = name.unwrap_or("").into();
         let name: Vec<_> = name
             .unwrap_or("")
             .chars()
@@ -589,7 +616,7 @@ impl Client {
                     {
                         self.press_paste(code);
                         let note = format!(
-                            "{} を {} に貼り付けました",
+                            "{} を {} に渡し、Ctrl+V を押しました",
                             self.files.summary, self.files.peer
                         );
                         self.files.show(&note);
@@ -612,8 +639,13 @@ impl Client {
         let active = self.files.transfer.as_ref().filter(|t| t.id == id);
         if let Op::Failed(reason) = op {
             if active.is_some() || self.files.request.is_some_and(|(n, _)| n == id) {
-                let note = self.files.reason(reason);
+                let mut note = self.files.reason(reason);
                 let requested = self.files.transfer.is_none();
+                if !requested {
+                    note = format!("{}\n{note}", self.files.summary);
+                } else if reason == Failure::Type {
+                    note = format!("{note}\n手元のクリップボードは前のままです");
+                }
                 self.files.reset();
                 self.files.show(&note);
                 if requested {
@@ -654,11 +686,16 @@ impl Client {
                         s @ 0..60 => format!("（残り約{s}秒）"),
                         s => format!("（残り約{}分）", s.div_ceil(60)),
                     };
+                    let after = match self.files.paste {
+                        _ if !self.files.upload || elapsed < 2. => "",
+                        Some(_) => "\n操作せずに待つと、そのまま貼り付けます",
+                        None => "\n貼り付けは保留中です。終わったら Ctrl+V を押してください",
+                    };
                     self.files
                         .progress
                         .set_fraction(written as f64 / total.max(1) as f64);
                     self.files.show(&format!(
-                        "{}\n{action}  {} / {}{rest}",
+                        "{}\n{action}  {} / {}{rest}{after}",
                         self.files.summary,
                         glib::format_size(written),
                         glib::format_size(total)
@@ -671,6 +708,7 @@ impl Client {
                     op: Op::Done {
                         folder: files::folder(&paths),
                         selected: false,
+                        saved: files::first_name(&paths),
                     },
                 });
                 self.files.transfer = None;
@@ -684,8 +722,16 @@ impl Client {
                 self.files.label.set_cursor_from_name(Some("grab"));
                 self.files.received = paths;
                 self.files.show_received();
+                // Nothing can be dragged from it here: get out of the way.
+                if self.window.is_fullscreen() {
+                    self.hide_files_later(id);
+                }
             }
-            Event::Sent { folder, selected } => {
+            Event::Sent {
+                folder,
+                selected,
+                saved,
+            } => {
                 let paste = self.files.paste.take();
                 let sent = self.files.sending.take();
                 let upload = self.files.upload;
@@ -699,18 +745,18 @@ impl Client {
                 let pasted = paste.filter(|_| selected && self.sharing);
                 let note = if let Some(code) = pasted {
                     self.press_paste(code);
-                    format!("{summary} を {peer} に貼り付けました")
+                    format!("{summary} を {peer} に渡し、Ctrl+V を押しました")
                 } else if upload {
                     format!(
-                        "{summary} は送信済みですが、まだ貼り付けていません\n{peer} で保存先を開いて Ctrl+V を押してください"
+                        "{summary} は送信済みで、まだ貼り付けていません\n{peer} で保存先を開いて Ctrl+V を押してください。その前に手元で別の物をコピーすると、そちらが貼られます"
                     )
                 } else {
-                    let place = if folder == "tonari" {
-                        folder
+                    let numbered = if saved.is_empty() || saved == self.files.first {
+                        String::new()
                     } else {
-                        format!("tonari/{folder}")
+                        format!("\n同じ名前があるため「{saved}」にしました")
                     };
-                    format!("{summary} を {peer} のダウンロード/{place} に保存しました")
+                    format!("{summary} を {peer} のダウンロード/{folder} に保存しました{numbered}")
                 };
                 let postponed = upload && pasted.is_none();
                 self.files.keep = postponed;
@@ -724,7 +770,7 @@ impl Client {
                     id,
                     op: Op::Failed(reason),
                 });
-                let note = self.files.reason(reason);
+                let note = format!("{}\n{}", self.files.summary, self.files.reason(reason));
                 self.files.reset();
                 self.files.show(&note);
             }

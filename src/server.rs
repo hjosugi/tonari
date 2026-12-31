@@ -1499,6 +1499,9 @@ impl Server {
 }
 
 pub fn run(opts: ServeOptions) -> anyhow::Result<()> {
+    if opts.files && !opts.clipboard {
+        log::warn!("file transfers stay off: they need clipboard sharing too (--clipboard)");
+    }
     log::info!(
         "{} target-usage={} rate-control={}",
         opts.codec.encoder,
